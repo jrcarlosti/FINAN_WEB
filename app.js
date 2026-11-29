@@ -75,24 +75,22 @@ const app = {
     const user = document.getElementById('login-user').value.trim();
     const pass = document.getElementById('login-pass').value.trim();
 
-    // Uma única chamada ao Apps Script: valida usuário/senha e já traz todos os
-    // dados iniciais na mesma execução (antes eram 2 chamadas sequenciais, cada
-    // uma pagando o cold start do Apps Script — login ficava bem mais lento).
-    this.request('login', { user, pass }).then(res => {
-      sessionStorage.setItem('fin_logged_in', 'true');
-      document.getElementById('login-screen').style.display = 'none';
-      document.getElementById('splash-screen').style.display = 'flex';
-      document.getElementById('user-name-display').innerText = (res.usuario && res.usuario.Nome) || user;
-
-      const syncStatus = document.getElementById('sync-status');
-      if (syncStatus) syncStatus.style.display = 'flex';
-
-      this.aplicarDadosSincronizados(res.dados || {});
-      this.finalizarRenderizacao();
-
-      if (syncStatus) syncStatus.style.display = 'none';
+    this.request('listar_usuarios').then(res => {
+      const usuarios = res.dados || [];
+      const match = usuarios.find(u => u.Login === user && String(u.Senha) === pass);
+      
+      if (match) {
+        sessionStorage.setItem('fin_logged_in', 'true');
+        document.getElementById('login-screen').style.display = 'none';
+        document.getElementById('splash-screen').style.display = 'flex';
+        document.getElementById('user-name-display').innerText = match.Nome || match.Login;
+        this.carregarDadosIniciais();
+      } else {
+        this.mostrarToast('Usuário ou senha incorretos.', 'error');
+        btn.disabled = false; btn.innerText = 'Entrar';
+      }
     }).catch(err => {
-      this.mostrarToast(typeof err === 'string' ? err : 'Erro ao contatar API: ' + err, 'error');
+      this.mostrarToast('Erro ao contatar API: ' + err, 'error');
       btn.disabled = false; btn.innerText = 'Entrar';
     });
   },
@@ -118,9 +116,6 @@ const app = {
     document.getElementById('btn-toggle-theme').addEventListener('click', () => {
       document.body.classList.toggle('theme-light');
       document.body.classList.toggle('theme-dark');
-      // Gráficos (Chart.js) capturam as cores no momento em que são desenhados;
-      // sem re-render aqui, legendas/rótulos ficam com a cor do tema anterior.
-      this.renderDashboard();
     });
 
     // Ocultar valores toggle (CSS blur instantâneo)
@@ -292,9 +287,11 @@ const app = {
         }
       }
 
+      const t0 = performance.now();
       window[callbackName] = (data) => {
         delete window[callbackName];
         document.body.removeChild(script);
+        this.registrarTempo(acao, performance.now() - t0, data);
         if (data.sucesso) resolve(data);
         else reject(data.mensagem || data.erro || 'Erro desconhecido');
       };
@@ -310,9 +307,49 @@ const app = {
     });
   },
 
+  // Movimentação com a TAG (categoria) "Transferência": só move saldo entre contas/reservas,
+  // não conta como receita nem despesa nos gráficos de Entradas/Saídas/Evolução.
+  isTransferencia(m) {
+    const cat = String(m.Categoria || '').trim().toLowerCase()
+      .normalize('NFD').replace(/[^ -~]/g, '');
+    return cat === 'transferencia';
+  },
+
+  // Rendimento de reserva/investimento é gravado como SAIDA (convenção interna do saldo),
+  // mas economicamente é receita: nos gráficos/totais conta como ENTRADA.
+  tipoEfetivo(m) {
+    const cat = String(m.Categoria || '').trim().toLowerCase();
+    if (cat === 'rendimento') return 'ENTRADA';
+    return m.Tipo;
+  },
+
+  // Diagnóstico de desempenho: registra no console (F12) o tempo de cada requisição e onde o servidor gastou.
+  // Para desligar: localStorage.setItem('fin_tempos','0')
+  registrarTempo(acao, msCliente, data) {
+    try {
+      if (localStorage.getItem('fin_tempos') === '0') return;
+      const t = data && data._tempos;
+      const srv = t ? t.servidor_ms : null;
+      const rotulo = acao === 'escrever' ? 'gravar' : acao;
+      console.groupCollapsed('⏱ ' + rotulo + ': total ' + (msCliente / 1000).toFixed(2) + 's' + (srv != null ? ' | servidor ' + (srv / 1000).toFixed(2) + 's' : ''));
+      if (t) {
+        console.table(t.etapas.map(e => ({ etapa: e[0], ms: e[1] })));
+        console.log('rede + partida a frio (total - servidor): ' + ((msCliente - srv) / 1000).toFixed(2) + 's');
+      }
+      console.groupEnd();
+      this.ultimosTempos = this.ultimosTempos || {};
+      this.ultimosTempos[rotulo] = { total_ms: Math.round(msCliente), servidor_ms: srv, etapas: t ? t.etapas : [] };
+    } catch (e) { /* diagnóstico nunca pode quebrar o app */ }
+  },
+
   requestEscrita(payload) {
     const payloadStr = JSON.stringify(payload);
-    return this.request('escrever', { payload: payloadStr });
+    // sync=1: o servidor devolve os dados atualizados na própria resposta; guardamos para o
+    // próximo carregarDadosIniciais() (que todos os fluxos já chamam) não fazer outra requisição.
+    return this.request('escrever', { payload: payloadStr, sync: 1 }).then(res => {
+      if (res && res.sync_dados) this._dadosPendentes = { dados: res.sync_dados, em: Date.now() };
+      return res;
+    });
   },
 
   // ── INICIALIZAÇÃO ──
@@ -326,34 +363,32 @@ const app = {
     }).catch(err => this.mostrarToast(err, 'error'));
   },
 
-  aplicarDadosSincronizados(dados) {
-    this.data.dashboard = dados.dashboard || null;
-    this.data.contas = dados.contas || [];
-    this.data.movimentacoes = dados.movimentacoes || [];
-    this.data.categorias = dados.categorias || [];
-    this.data.cartoes = dados.cartoes || [];
-    this.data.reservas = dados.reservas || [];
-    this.data.investimentos = dados.investimentos || [];
-  },
-
-  finalizarRenderizacao() {
-    this.preencherSelects();
-    this.renderDashboard();
-    this.renderContas();
-    this.renderFluxo();
-    this.renderCategorias();
-    this.renderReservas();
-    this.renderInvestimentos();
-    this.renderCartoes();
-    this.esconderSplash();
-  },
-
-  carregarDadosIniciais() {
+  // recalcular=true (botão Sincronizar): o servidor recalcula contas, reservas e investimentos antes de responder
+  carregarDadosIniciais(recalcular = false) {
     const syncStatus = document.getElementById('sync-status');
     if (syncStatus) syncStatus.style.display = 'flex';
 
-    const carregarAgrupado = () => this.request('sincronizar_tudo').then(res => {
-      this.aplicarDadosSincronizados(res.dados || {});
+    // Dados já devolvidos pela última gravação (válidos por 15s) evitam uma requisição extra.
+    const pend = this._dadosPendentes;
+    this._dadosPendentes = null;
+    const usarPendentes = recalcular !== true && pend && (Date.now() - pend.em) < 15000;
+    const carregarAgrupado = () => (usarPendentes
+      ? Promise.resolve({ dados: pend.dados })
+      : this.request('sincronizar_tudo', recalcular === true ? { recalcular: 1 } : {})
+    ).then(res => {
+      const dados = res.dados || {};
+      this.data.dashboard = dados.dashboard || null;
+      this.data.contas = dados.contas || [];
+      this.data.movimentacoes = dados.movimentacoes || [];
+      this.data.categorias = dados.categorias || [];
+      this.data.cartoes = dados.cartoes || [];
+      this.data.reservas = dados.reservas || [];
+      this.data.investimentos = dados.investimentos || [];
+      // Conferência de integridade (só no botão Sincronizar): avisa se algum saldo estava divergente
+      if (Array.isArray(dados.integridade) && dados.integridade.length) {
+        const nomes = dados.integridade.map(x => x.nome || x.id).join(', ');
+        this.mostrarToast(`Saldos corrigidos pelo recálculo: ${nomes}`, 'warning');
+      }
     });
 
     const carregarSeparado = () => Promise.all([
@@ -376,7 +411,17 @@ const app = {
 
     carregarAgrupado()
       .catch(() => carregarSeparado())
-      .then(() => this.finalizarRenderizacao())
+      .then(() => {
+        this.preencherSelects();
+        this.renderDashboard();
+        this.renderContas();
+        this.renderFluxo();
+        this.renderCategorias();
+        this.renderReservas();
+        this.renderInvestimentos();
+        this.renderCartoes();
+        this.esconderSplash();
+      })
       .catch(err => {
         this.mostrarToast(err, 'error');
       })
@@ -406,16 +451,11 @@ const app = {
     const pendentes = [];
     const despesasPorCategoria = {};
 
-    const isTransferencia = mov => {
-      const categoria = String(mov.Categoria || '').trim().toLowerCase();
-      const descricao = String(mov.Descricao || '').trim().toLowerCase();
-      return categoria.includes('transfer') || categoria === 'transferência' || categoria === 'transferencia' || descricao.includes('transfer') || descricao.includes('aporte') || descricao.includes('resgate') || (mov.ID_Conta_Origem && mov.ID_Conta_Destino);
-    };
-
     movs.forEach(m => {
-      if (!isTransferencia(m)) {
-        if(m.Tipo === 'ENTRADA') totalReceitasMes += Number(m.Valor);
-        else if(m.Tipo === 'SAIDA') {
+      if (!this.isTransferencia(m)) {
+        const tipoEf = this.tipoEfetivo(m);
+        if(tipoEf === 'ENTRADA') totalReceitasMes += Number(m.Valor);
+        else if(tipoEf === 'SAIDA') {
            totalDespesasMes += Number(m.Valor);
            if (!despesasPorCategoria[m.Categoria]) despesasPorCategoria[m.Categoria] = 0;
            despesasPorCategoria[m.Categoria] += Number(m.Valor);
@@ -457,44 +497,16 @@ const app = {
     const ctx = document.getElementById('chart-categorias');
     if(ctx) {
       if(this.chartCategorias) this.chartCategorias.destroy();
-
-      // Paleta categórica validada (ordem fixa, hues distintos para daltonismo),
-      // com um passo dedicado para cada tema — nunca a mesma cor "clara" sobre
-      // fundo claro nem "escura" sobre fundo escuro.
-      const isDark = document.body.classList.contains('theme-dark');
-      const CORES_CATEGORIA = isDark
-        ? ['#3987e5', '#d95926', '#199e70', '#c98500', '#d55181', '#9085e9', '#e66767', '#94a3b8']
-        : ['#2a78d6', '#eb6834', '#1baf7a', '#eda100', '#e87ba4', '#4a3aa7', '#e34948', '#64748b'];
-
-      // Mesmos valores de body.theme-light/body.theme-dark em style.css — lidos
-      // diretamente (em vez de getComputedStyle) para o gráfico nunca ficar
-      // dependente de timing de resolução de variável CSS.
-      const corSuperficie = isDark ? '#1e293b' : '#ffffff';
-      const corTextoPrimario = isDark ? '#f8fafc' : '#0f172a';
-      const corTextoSecundario = isDark ? '#94a3b8' : '#64748b';
-
-      // Categorias pequenas demais poluem a rosca e a legenda: mantemos as
-      // maiores e agrupamos o resto em "Outras", como uma pizza profissional.
-      const MAX_FATIAS = 7;
-      const entradas = Object.entries(despesasPorCategoria).sort((a, b) => b[1] - a[1]);
-      let labels, values;
-      if (entradas.length > MAX_FATIAS) {
-        const principais = entradas.slice(0, MAX_FATIAS);
-        const outrasSoma = entradas.slice(MAX_FATIAS).reduce((s, [, v]) => s + v, 0);
-        labels = [...principais.map(e => e[0]), 'Outras'];
-        values = [...principais.map(e => e[1]), outrasSoma];
-      } else {
-        labels = entradas.map(e => e[0]);
-        values = entradas.map(e => e[1]);
-      }
-
+      
+      const labels = Object.keys(despesasPorCategoria);
+      const values = Object.values(despesasPorCategoria);
+      
       if(labels.length === 0) {
         labels.push('Sem despesas');
         values.push(1);
       }
 
       const totalDespesas = values.reduce((a, b) => a + b, 0);
-      const cores = labels.map((_, i) => CORES_CATEGORIA[i % CORES_CATEGORIA.length]);
 
       this.chartCategorias = new Chart(ctx, {
         type: 'doughnut',
@@ -502,26 +514,22 @@ const app = {
           labels: labels,
           datasets: [{
             data: values,
-            backgroundColor: cores,
+            backgroundColor: ['#ef4444', '#f59e0b', '#3b82f6', '#8b5cf6', '#10b981', '#64748b', '#06b6d4', '#f97316'],
             borderWidth: 2,
-            borderColor: corSuperficie,
-            hoverOffset: 6
+            borderColor: '#1e293b'
           }]
         },
         options: {
           responsive: true, maintainAspectRatio: false,
-          cutout: '68%',
-          plugins: {
+          plugins: { 
             legend: {
               position: 'right',
               labels: {
-                color: corTextoPrimario,
+                color: '#e2e8f0',
                 font: { size: 13, weight: '600' },
                 padding: 18,
-                boxWidth: 12,
-                boxHeight: 12,
-                usePointStyle: true,
-                pointStyle: 'circle',
+                boxWidth: 14,
+                boxHeight: 14,
                 generateLabels: function(chart) {
                   const data = chart.data;
                   return data.labels.map((label, i) => {
@@ -531,7 +539,6 @@ const app = {
                       text: `${label}  ${pct}%`,
                       fillStyle: data.datasets[0].backgroundColor[i],
                       strokeStyle: data.datasets[0].backgroundColor[i],
-                      fontColor: corTextoPrimario,
                       hidden: false,
                       index: i
                     };
@@ -539,52 +546,19 @@ const app = {
                 }
               }
             },
-            tooltip: {
-              callbacks: {
-                label: function(context) {
-                  const val = context.parsed;
-                  const pct = totalDespesas > 0 ? ((val / totalDespesas) * 100).toFixed(1) : 0;
-                  const valorFmt = app.ocultarValoresGraficos ? '••••' : app.formatarMoeda(val);
-                  return ` ${valorFmt} (${pct}%)`;
-                }
-              }
-            },
             datalabels: {
               formatter: function(value, ctx) {
-                const pct = totalDespesas > 0 ? (value / totalDespesas) * 100 : 0;
-                // Rótulo direto só nas fatias relevantes; fatias pequenas ficam
-                // só na legenda/tooltip para não poluir o gráfico.
-                if (pct < 5) return '';
-                return app.ocultarValoresGraficos ? '••••' : pct.toFixed(1) + '%';
+                const pct = totalDespesas > 0 ? ((value / totalDespesas) * 100).toFixed(1) + '%' : '';
+                return app.ocultarValoresGraficos ? '••••' : pct;
               },
               color: '#ffffff',
               font: { weight: 'bold', size: 12 },
-              textStrokeColor: 'rgba(0,0,0,0.55)',
+              textStrokeColor: 'rgba(0,0,0,0.7)',
               textStrokeWidth: 3,
               display: function(context) { return context.dataset.data[context.dataIndex] > 0; }
             }
           }
-        },
-        plugins: [{
-          id: 'totalCentral',
-          afterDraw(chart) {
-            if (chart.config.type !== 'doughnut') return;
-            const { ctx, chartArea: { left, right, top, bottom } } = chart;
-            const cx = (left + right) / 2;
-            const cy = (top + bottom) / 2;
-            ctx.save();
-            ctx.textAlign = 'center';
-            ctx.textBaseline = 'middle';
-            ctx.fillStyle = corTextoSecundario;
-            ctx.font = '600 11px Inter, sans-serif';
-            ctx.fillText('TOTAL', cx, cy - 12);
-            ctx.fillStyle = corTextoPrimario;
-            ctx.font = '700 16px Inter, sans-serif';
-            const totalFmt = app.ocultarValoresGraficos ? '••••' : app.formatarMoeda(totalDespesas);
-            ctx.fillText(totalFmt, cx, cy + 10);
-            ctx.restore();
-          }
-        }]
+        }
       });
     }
 
@@ -595,12 +569,13 @@ const app = {
 
       const mesesMap = {};
       movs.forEach(m => {
-        if (!m.Data || isTransferencia(m)) return;
+        if (!m.Data || this.isTransferencia(m)) return;
         const mStr = String(m.Data).substring(0, 7);
         if (!mesesMap[mStr]) mesesMap[mStr] = { Receitas: 0, Despesas: 0 };
-
-        if (m.Tipo === 'ENTRADA') mesesMap[mStr].Receitas += Number(m.Valor);
-        else if (m.Tipo === 'SAIDA') mesesMap[mStr].Despesas += Number(m.Valor);
+        
+        const tipoEf = this.tipoEfetivo(m);
+        if (tipoEf === 'ENTRADA') mesesMap[mStr].Receitas += Number(m.Valor);
+        else if (tipoEf === 'SAIDA') mesesMap[mStr].Despesas += Number(m.Valor);
       });
       
       const sortedKeys = Object.keys(mesesMap).sort();
@@ -802,8 +777,8 @@ const app = {
       const conta = this.data.contas.find(c => c.ID === m.ID_Conta_Origem) || this.data.reservas.find(r => r.ID === m.ID_Reserva) || { Nome: '-' };
       const cartao = this.data.cartoes.find(c => c.ID === m.ID_Cartao) || { Nome: '-' };
       const categoria = this.data.categorias.find(c => c.Nome === m.Categoria) || { Tipo: '', Cor: '#64748b', Icone: 'tag' };
-      const valColor = m.Tipo === 'SAIDA' ? 'var(--danger)' : 'var(--success)';
-      const sinal = m.Tipo === 'SAIDA' ? '-' : '+';
+      const valColor = this.tipoEfetivo(m) === 'SAIDA' ? 'var(--danger)' : 'var(--success)';
+      const sinal = this.tipoEfetivo(m) === 'SAIDA' ? '-' : '+';
       const status = String(m.Status || '').trim().toUpperCase();
       const isVencido = status === 'VENCIDO' || (status === 'PENDENTE' && new Date(m.Data).getTime() < new Date().setHours(0,0,0,0));
       const rowBg = status === 'PAGO'
@@ -966,17 +941,11 @@ const app = {
       let totalEntradas = 0;
       let totalSaidas = 0;
       
-      const isTransferencia = mov => {
-        const categoria = String(mov.Categoria || '').trim().toLowerCase();
-        const descricao = String(mov.Descricao || '').trim().toLowerCase();
-        return categoria.includes('transfer') || categoria === 'transfer�ncia' || categoria === 'transferencia' || descricao.includes('transfer') || descricao.includes('aporte') || descricao.includes('resgate') || (mov.ID_Conta_Origem && mov.ID_Conta_Destino);
-      };
-
-
       movs.forEach(m => {
-        if (isTransferencia(m)) return;
-        if (m.Tipo === 'ENTRADA') totalEntradas += Number(m.Valor);
-        else if (m.Tipo === 'SAIDA') totalSaidas += Number(m.Valor);
+        if (this.isTransferencia(m)) return;
+        const tipoEf = this.tipoEfetivo(m);
+        if (tipoEf === 'ENTRADA') totalEntradas += Number(m.Valor);
+        else if (tipoEf === 'SAIDA') totalSaidas += Number(m.Valor);
       });
       
       const saldo = totalEntradas - totalSaidas;
@@ -1507,7 +1476,7 @@ const app = {
 
     // Ajustar se a "Conta" selecionada for na verdade uma Reserva
     const contaSel = document.getElementById('lanc-conta').value;
-    if (contaSel.startsWith('RSV-')) {
+    if (contaSel.startsWith('RSV')) {
       payload.dados.ID_Reserva = contaSel;
       payload.dados.ID_Conta_Origem = '';
     }
@@ -1541,10 +1510,6 @@ const app = {
     // Repopula o select de categoria conforme o Tipo antes de selecionar o valor
     this.atualizarCategoriasParaSelect('edit-categoria', mov.Tipo);
     document.getElementById('edit-categoria').value = mov.Categoria;
-    // Exibe/oculta o campo KM conforme a categoria e já preenche o valor salvo
-    // (setar .value via JS não dispara o "onchange" do select, por isso a chamada manual).
-    this.verificarCategoriaCarro(document.getElementById('edit-categoria'), 'edit-grupo-km');
-    document.getElementById('edit-km').value = mov.KM || '';
     document.getElementById('edit-status').value = String(mov.Status).toUpperCase();
     document.getElementById('edit-cartao').value = mov.ID_Cartao || '';
     document.getElementById('edit-parcelas').value = mov.Parcela_Info || '1';
@@ -1556,12 +1521,6 @@ const app = {
     btn.disabled = true; btn.innerText = 'Salvando...';
 
     const id = document.getElementById('edit-id').value;
-    const catSelect = document.getElementById('edit-categoria');
-    const categoriaNome = catSelect.options[catSelect.selectedIndex]?.text || '';
-    const kmValor = (categoriaNome.toUpperCase() === 'CARRO')
-      ? (document.getElementById('edit-km')?.value.trim() || '')
-      : '';
-
     const payload = {
       acao: 'atualizar_movimentacao',
       id: id,
@@ -1573,13 +1532,12 @@ const app = {
         ID_Conta_Origem: document.getElementById('edit-conta').value,
         Categoria: document.getElementById('edit-categoria').value,
         Status: document.getElementById('edit-status').value,
-        ID_Cartao: document.getElementById('edit-cartao').value,
-        KM: kmValor
+        ID_Cartao: document.getElementById('edit-cartao').value
       }
     };
 
     const contaSel = document.getElementById('edit-conta').value;
-    if (contaSel.startsWith('RSV-')) {
+    if (contaSel.startsWith('RSV')) {
       payload.dados.ID_Reserva = contaSel;
       payload.dados.ID_Conta_Origem = '';
     } else {
@@ -1611,64 +1569,31 @@ const app = {
 
     const origem = document.getElementById('transf-conta-origem').value;
     const destino = document.getElementById('transf-conta-destino').value;
-
-    // Reservas/Investimentos não são linhas da aba CONTAS: o saldo delas só é
-    // atualizado quando a movimentação traz ID_Reserva preenchido, usando o
-    // mesmo Tipo relativo à conta que o fluxo de Aporte usa (SAIDA = dinheiro
-    // saindo da conta para dentro da reserva/investimento = credita o alvo;
-    // ENTRADA = dinheiro voltando para a conta = debita o alvo).
-    const ehReservaOuInvestimento = (id) => {
-      const s = String(id || '');
-      return s.startsWith('RSV_') || s.startsWith('RSV') || s.startsWith('INV_') || s.startsWith('INV');
+    // Uma única requisição grava saída + entrada e recalcula saldos uma vez só
+    const payload = {
+      acao: 'registrar_transferencia',
+      dados: {
+        Descricao: desc,
+        Valor: valor,
+        ID_Conta_Origem: origem,
+        ID_Conta_Destino: destino,
+        Data_Origem: document.getElementById('transf-data-origem').value,
+        Status_Origem: document.getElementById('transf-status-origem').value,
+        Data_Destino: document.getElementById('transf-data-destino').value,
+        Status_Destino: document.getElementById('transf-status-destino').value
+      }
     };
 
-    const dadosSaida = {
-      Tipo: 'SAIDA',
-      Data: document.getElementById('transf-data-origem').value,
-      Descricao: desc,
-      Valor: valor,
-      ID_Conta_Origem: origem,
-      ID_Conta_Destino: destino,
-      Categoria: 'Transferência',
-      Status: document.getElementById('transf-status-origem').value
-    };
-    if (ehReservaOuInvestimento(origem)) {
-      dadosSaida.Tipo = 'ENTRADA';
-      dadosSaida.ID_Reserva = origem;
-    }
-    const payloadSaida = { acao: 'registrar_movimentacao', dados: dadosSaida };
-
-    const dadosEntrada = {
-      Tipo: 'ENTRADA',
-      Data: document.getElementById('transf-data-destino').value,
-      Descricao: desc,
-      Valor: valor,
-      ID_Conta_Origem: destino,
-      ID_Conta_Destino: origem,
-      Categoria: 'Transferência',
-      Status: document.getElementById('transf-status-destino').value
-    };
-    if (ehReservaOuInvestimento(destino)) {
-      dadosEntrada.Tipo = 'SAIDA';
-      dadosEntrada.ID_Reserva = destino;
-    }
-    const payloadEntrada = { acao: 'registrar_movimentacao', dados: dadosEntrada };
-
-    // UX Otimizado: fecha modal imediatamente, reseta formulário e simula sucesso
-    // instantâneo (mesmo padrão do Novo Lançamento) em vez de deixar o usuário
-    // esperando parado com o botão "Processando..." até as 2 chamadas voltarem.
+    // UX otimizado (igual aos demais): fecha o modal na hora e sincroniza em segundo plano
     this.fecharModal('modal-transferencia');
     document.getElementById('form-transferencia').reset();
-    this.mostrarToast('Sincronizando transferência com a nuvem...', 'info');
     btn.disabled = false; btn.innerText = 'Realizar Transferência';
+    this.mostrarToast('Sincronizando com a nuvem...', 'info');
 
-    // Primeiro salva a saída, depois a entrada (sequencial de propósito: evita
-    // corrida entre as duas execuções do Apps Script ao recalcular saldos).
-    this.requestEscrita(payloadSaida)
-      .then(() => this.requestEscrita(payloadEntrada))
-      .then(() => {
-        this.mostrarToast('Transferência realizada com sucesso!', 'success');
-        this.carregarDadosIniciais(); // Recarrega silenciosamente em background
+    this.requestEscrita(payload)
+      .then(res => {
+        this.mostrarToast(res.mensagem || 'Transferência realizada com sucesso!', 'success');
+        this.carregarDadosIniciais();
       })
       .catch(err => {
         this.mostrarToast('Erro ao salvar: ' + err, 'error');
@@ -2423,7 +2348,7 @@ const app = {
         divKm.style.display = 'flex';
       } else {
         divKm.style.display = 'none';
-        const inputKm = divKm.querySelector('input');
+        const inputKm = document.getElementById('lanc-km');
         if (inputKm) inputKm.value = '';
       }
     }

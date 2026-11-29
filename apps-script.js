@@ -24,19 +24,13 @@
  * ============================================================
  */
 
-// Evita recalcular saldos mais de uma vez dentro da mesma execução do
-// script (uma sincronização completa chama getDashboard()/listarContas()
-// várias vezes; sem esse guard, recalcularTodosSaldos() relia/reescrevia
-// a planilha inteira a cada chamada, triplicando o I/O por sincronização).
-let _saldosRecalculadosNestaExecucao = false;
-
 const HEADERS = {
   CONTAS:        ['ID','Nome','Tipo','Banco','Saldo_Inicial','Saldo_Atual','Cor','Ativo'],
   MOVIMENTACOES: ['ID','Data','Hora','Tipo','Descricao','Valor','ID_Conta_Origem','ID_Conta_Destino','Categoria','Forma_Pagamento','Status','ID_Cartao','Parcela_Info','ID_Reserva','Observacao','Operador','KM'],
   CARTOES:       ['ID','Nome','Limite','Dia_Fechamento','Dia_Vencimento','ID_Conta_Pagamento','Cor','Ativo'],
   FATURAS:       ['ID','ID_Cartao','Mes_Ano','Valor_Total','Status','Data_Vencimento'],
-  RESERVAS:      ['ID','Nome','Meta_Valor','Valor_Atual','Cor','Icone','Status'],
-  INVESTIMENTOS: ['ID','Nome','Meta_Valor','Valor_Atual','Cor','Icone','Status'],
+  RESERVAS:      ['ID','Nome','Meta_Valor','Valor_Atual','Cor','Icone','Status','Saldo_Inicial'],
+  INVESTIMENTOS: ['ID','Nome','Meta_Valor','Valor_Atual','Cor','Icone','Status','Saldo_Inicial'],
   CATEGORIAS:    ['ID','Nome','Tipo','Cor','Icone'],
   USUARIOS:      ['ID','Nome','Login','Senha','Cargo']
 };
@@ -86,7 +80,8 @@ function parseNum(val) {
 function formatarDataVal(val) {
   if (!val && val !== 0) return '';
   if (val instanceof Date) {
-    return Utilities.formatDate(val, 'UTC', 'yyyy-MM-dd');
+    // Mesmo resultado de Utilities.formatDate(val,'UTC','yyyy-MM-dd'), porém em JS puro (sem chamada de serviço por célula)
+    return isNaN(val.getTime()) ? '' : val.toISOString().substring(0, 10);
   }
   const s = String(val).trim();
   if (s.indexOf('/') >= 0) {
@@ -98,9 +93,8 @@ function formatarDataVal(val) {
   return s.substring(0, 10);
 }
 
-function abaParaJSON(nomeAba) {
-  const aba = getAba(nomeAba);
-  const rows = aba.getDataRange().getValues();
+function abaParaJSON(nomeAba, linhasPre) {
+  const rows = linhasPre || getAba(nomeAba).getDataRange().getValues();
   if (rows.length <= 1) return [];
   const h = rows[0];
   return rows.slice(1).map(r => {
@@ -116,88 +110,239 @@ function abaParaJSON(nomeAba) {
   });
 }
 
-/* ── RECALCULAR SALDOS ──────────────────────────────────── */
-function recalcularTodosSaldos() {
-  if (_saldosRecalculadosNestaExecucao) return;
-
-  const ss = SpreadsheetApp.getActiveSpreadsheet();
-  const movs = abaParaJSON('MOVIMENTACOES').filter(m => {
-    const s = String(m.Status).toUpperCase();
-    return s === 'PAGO' || s === 'CONCLUIDO' || s === 'SUCESSO';
-  });
-
-  recalcularContas(ss, movs);
-  // Reservas e Investimentos já têm o saldo atualizado de forma incremental
-  // em atualizarSaldoReservaPorMovimentacao/atualizarSaldoInvestimentoPorMovimentacao
-  // (chamadas em registrarMovimentacao). recalcularReservas() nunca gravou o
-  // resultado na planilha (função legada sem setValues) e recalcularInvestimentos()
-  // está vazia — chamá-las aqui só lia a planilha inteira à toa a cada sincronização.
-
-  _saldosRecalculadosNestaExecucao = true;
+/* ── MEDIÇÃO DE TEMPO (diagnóstico; devolvido em "_tempos" nas respostas) ── */
+var _T0 = Date.now(), _TL = Date.now(), _TEMPOS = [];
+// Última leitura de MOVIMENTACOES feita pelo recálculo NESTA execução (o recálculo é sempre a última
+// coisa que mexe nas movimentações, então a leitura segue válida para a sincronização que vem depois).
+var _MOV_LINHAS = null;
+function iniciarMedicao() { _T0 = Date.now(); _TL = _T0; _TEMPOS = []; _MOV_LINHAS = null; }
+function marcar(etapa) {
+  const n = Date.now();
+  _TEMPOS.push([etapa, n - _TL]);
+  _TL = n;
 }
 
-function recalcularContas(ss, movs) {
-  const aba = getAba('CONTAS');
-  const range = aba.getDataRange();
-  const data = range.getValues();
-  if (data.length <= 1) return;
-  
-  const h = data[0];
-  const idxId = h.indexOf('ID');
-  const idxInicial = h.indexOf('Saldo_Inicial');
-  const idxAtual = h.indexOf('Saldo_Atual');
+/* ── CACHE de abas que quase não mudam (CATEGORIAS, CARTOES) ───────────────
+ * Limpo a cada gravação que não seja de movimentação e a cada Sincronizar manual. */
+const CACHE_ABAS = ['aba_CARTOES', 'aba_CATEGORIAS'];
+const TTL_CACHE_SEG = 600;
+function lerCacheAba(nome) {
+  try {
+    const v = CacheService.getScriptCache().get('aba_' + nome);
+    return v ? JSON.parse(v) : null;
+  } catch (e) { return null; }
+}
+function gravarCacheAba(nome, dados) {
+  try { CacheService.getScriptCache().put('aba_' + nome, JSON.stringify(dados), TTL_CACHE_SEG); } catch (e) { /* >100KB etc.: segue sem cache */ }
+}
+function limparCacheAbas() {
+  try { CacheService.getScriptCache().removeAll(CACHE_ABAS); } catch (e) { }
+}
 
+/* ── REGRAS DE NEGÓCIO (fonte única) ────────────────────── */
+function semAcento(s) {
+  return String(s || '').trim().toLowerCase().normalize('NFD').replace(/[^ -~]/g, '');
+}
+
+// Categoria "Transferência": só move saldo entre contas/reservas; não é receita nem despesa.
+function ehTransferencia(m) {
+  return semAcento(m.Categoria) === 'transferencia';
+}
+
+// Rendimento é gravado como SAIDA (convenção do saldo), mas economicamente é receita.
+function tipoEfetivo(m) {
+  return semAcento(m.Categoria) === 'rendimento' ? 'ENTRADA' : String(m.Tipo).toUpperCase();
+}
+
+function statusPago(s) {
+  s = String(s).toUpperCase();
+  return s === 'PAGO' || s === 'CONCLUIDO' || s === 'SUCESSO';
+}
+
+/* ── CÁLCULO DE SALDOS (uma leitura, uma passada) ─────────── */
+// Lê MOVIMENTACOES UMA vez e acumula, em uma única passada, o efeito de cada
+// movimentação paga em:
+//  - contas:  por ID_Conta_Origem (ENTRADA soma, SAIDA subtrai)
+//  - alvos (reservas e investimentos):
+//      · com ID_Reserva: aporte/resgate/transferência/rendimento seguem "SAIDA da conta =
+//        soma no alvo"; demais categorias (Salário, despesa) são diretas: ENTRADA soma, SAIDA subtrai
+//      · sem ID_Reserva e alvo em ID_Conta_Origem (transferência entre reservas): ENTRADA soma, SAIDA subtrai
+function calcularEfeitos() {
+  const rows = getAba('MOVIMENTACOES').getDataRange().getValues();
+  _MOV_LINHAS = rows;
+  marcar('calc:ler_movimentacoes');
+  const contas = {};
+  const alvos = {};
+  if (rows.length <= 1) return { contas, alvos };
+
+  const h = rows[0];
+  const iTipo = h.indexOf('Tipo'), iValor = h.indexOf('Valor');
+  const iOrig = h.indexOf('ID_Conta_Origem'), iDest = h.indexOf('ID_Conta_Destino');
+  const iCat = h.indexOf('Categoria'), iSt = h.indexOf('Status'), iRes = h.indexOf('ID_Reserva');
+
+  for (let i = 1; i < rows.length; i++) {
+    const r = rows[i];
+    if (!statusPago(r[iSt])) continue;
+    const v = parseNum(r[iValor]);
+    const tp = String(r[iTipo]).toUpperCase();
+    const orig = String(r[iOrig] || '');
+    const dest = String(r[iDest] || '');
+    const idRes = String(r[iRes] || '');
+
+    // Contas
+    if (orig) {
+      if (tp === 'ENTRADA') contas[orig] = (contas[orig] || 0) + v;
+      else if (tp === 'SAIDA') contas[orig] = (contas[orig] || 0) - v;
+      else if (tp === 'TRANSFERENCIA') {
+        contas[orig] = (contas[orig] || 0) - v;
+        if (dest) contas[dest] = (contas[dest] || 0) + v;
+      }
+    }
+
+    // Reservas / investimentos
+    if (idRes) {
+      const cat = semAcento(r[iCat]);
+      const ehAporte = cat.indexOf('transfer') >= 0 || cat.indexOf('aporte') >= 0 ||
+                       cat.indexOf('resgate') >= 0 || cat.indexOf('rendimento') >= 0;
+      const sinal = ehAporte ? 1 : -1;
+      if (tp === 'SAIDA') alvos[idRes] = (alvos[idRes] || 0) + sinal * v;
+      else if (tp === 'ENTRADA') alvos[idRes] = (alvos[idRes] || 0) - sinal * v;
+    } else if (orig) {
+      if (tp === 'ENTRADA') alvos[orig] = (alvos[orig] || 0) + v;
+      else if (tp === 'SAIDA') alvos[orig] = (alvos[orig] || 0) - v;
+    }
+  }
+  marcar('calc:somar');
+  return { contas, alvos };
+}
+
+/* ── RECALCULAR SALDOS ──────────────────────────────────── */
+// Recalcula contas, reservas e investimentos a partir das movimentações (fonte da verdade).
+// Retorna a lista de divergências corrigidas (saldo guardado != saldo calculado).
+// Deve ser chamado dentro do lock de gravação (ver comLock).
+function recalcularTodosSaldos() {
+  const ef = calcularEfeitos();
+  const div = [];
+  recalcularContas(ef, div);
+  recalcularSaldoAlvo('RESERVAS', ef, div);
+  recalcularSaldoAlvo('INVESTIMENTOS', ef, div);
+  return div;
+}
+
+function registrarDivergencia(div, tipo, nome, id, antes, depois) {
+  if (Math.abs(antes - depois) > 0.005) {
+    div.push({ tipo: tipo, nome: nome, id: id, antes: antes, depois: depois });
+  }
+}
+
+// Escreve somente a coluna de saldo (não reescreve a linha inteira).
+function recalcularContas(ef, div) {
+  const aba = getAba('CONTAS');
+  const data = aba.getDataRange().getValues();
+  if (data.length <= 1) return;
+
+  const h = data[0];
+  const idxId = h.indexOf('ID'), idxNome = h.indexOf('Nome');
+  const idxInicial = h.indexOf('Saldo_Inicial'), idxAtual = h.indexOf('Saldo_Atual');
+
+  const novos = [];
   for (let i = 1; i < data.length; i++) {
     const id = String(data[i][idxId]);
-    let saldo = parseNum(data[i][idxInicial]);
-    
-    movs.forEach(m => {
-      const v = parseNum(m.Valor);
-      const tp = String(m.Tipo).toUpperCase();
-      const orig = String(m.ID_Conta_Origem);
-      const dest = String(m.ID_Conta_Destino);
-
-      if (tp === 'ENTRADA' && orig === id) saldo += v;
-      else if (tp === 'SAIDA' && orig === id) saldo -= v;
-      else if (tp === 'TRANSFERENCIA') {
-        if (orig === id) saldo -= v;
-        if (dest === id) saldo += v;
-      }
-    });
-    data[i][idxAtual] = saldo;
+    const saldo = parseNum(data[i][idxInicial]) + (ef.contas[id] || 0);
+    if (div) registrarDivergencia(div, 'Conta', data[i][idxNome], id, parseNum(data[i][idxAtual]), saldo);
+    novos.push([saldo]);
   }
-  range.setValues(data);
+  aba.getRange(2, idxAtual + 1, novos.length, 1).setValues(novos);
+  marcar('calc:contas(ler+escrever)');
+}
+
+// Garante a coluna Saldo_Inicial em RESERVAS/INVESTIMENTOS. Em planilhas antigas,
+// Saldo_Inicial = Valor_Atual - efeito das movimentações (preserva o saldo atual).
+function garantirSaldoInicial(nomeAba, ef) {
+  const aba = getAba(nomeAba);
+  const lastCol = Math.max(aba.getLastColumn(), 1);
+  const h = aba.getRange(1, 1, 1, lastCol).getValues()[0];
+  if (h.indexOf('Saldo_Inicial') >= 0) return;
+
+  const col = lastCol + 1;
+  aba.getRange(1, col).setValue('Saldo_Inicial')
+     .setBackground('#1e293b').setFontColor('#f8fafc').setFontWeight('bold');
+  const n = aba.getLastRow();
+  if (n <= 1) return;
+
+  ef = ef || calcularEfeitos();
+  const idxId = h.indexOf('ID');
+  const idxAtual = h.indexOf('Valor_Atual');
+  const dados = aba.getRange(2, 1, n - 1, lastCol).getValues();
+  const iniciais = dados.map(r => [parseNum(r[idxAtual]) - (ef.alvos[String(r[idxId])] || 0)]);
+  aba.getRange(2, col, n - 1, 1).setValues(iniciais);
+}
+
+// Valor_Atual = Saldo_Inicial + efeito de todas as movimentações pagas.
+function recalcularSaldoAlvo(nomeAba, ef, div) {
+  garantirSaldoInicial(nomeAba, ef);
+  const aba = getAba(nomeAba);
+  const data = aba.getDataRange().getValues();
+  if (data.length <= 1) return;
+
+  const h = data[0];
+  const idxId = h.indexOf('ID'), idxNome = h.indexOf('Nome');
+  const idxAtual = h.indexOf('Valor_Atual'), idxIni = h.indexOf('Saldo_Inicial');
+  const rotulo = nomeAba === 'RESERVAS' ? 'Reserva' : 'Investimento';
+
+  const novos = [];
+  for (let i = 1; i < data.length; i++) {
+    const id = String(data[i][idxId]);
+    const saldo = parseNum(data[i][idxIni]) + (ef.alvos[id] || 0);
+    if (div) registrarDivergencia(div, rotulo, data[i][idxNome], id, parseNum(data[i][idxAtual]), saldo);
+    novos.push([saldo]);
+  }
+  aba.getRange(2, idxAtual + 1, novos.length, 1).setValues(novos);
+  marcar('calc:' + nomeAba.toLowerCase() + '(ler+escrever)');
+}
+
+/* ── CONCORRÊNCIA ────────────────────────────────────────── */
+// Várias pessoas gravando ao mesmo tempo: serializa as gravações para que
+// leitura -> cálculo -> escrita de saldos nunca se sobreponham.
+function comLock(fn) {
+  const lock = LockService.getScriptLock();
+  try {
+    lock.waitLock(25000);
+  } catch (err) {
+    return { sucesso: false, mensagem: 'Sistema ocupado com outra gravação. Tente novamente em instantes.' };
+  }
+  marcar('esperar_trava');
+  try {
+    return fn();
+  } finally {
+    lock.releaseLock();
+  }
 }
 
 /* ── CONTAS ──────────────────────────────────────────────── */
+// Leitura pura: NÃO recalcula (gravações e o botão Sincronizar já recalculam).
 function listarContas() {
-  recalcularTodosSaldos();
   return abaParaJSON('CONTAS').filter(c => String(c.Ativo) !== 'false');
 }
 
+// Cada aba é lida uma única vez; o dashboard reaproveita essas leituras.
 function getDadosSincronizacaoCompleta() {
-  // Lê cada aba uma única vez e reaproveita os arrays (contas/movimentações/
-  // reservas/cartões) tanto para o payload quanto para montar o dashboard,
-  // em vez de getDashboard() ler tudo de novo do zero por baixo dos panos.
-  const contas = listarContas();
-  const movimentacoes = listarMovimentacoes();
-  const reservas = listarReservas();
-  const cartoes = listarCartoes();
-  const categorias = listarCategorias();
-  const investimentos = listarInvestimentos();
-
-  // listarMovimentacoes() devolve mais recentes primeiro; montarDashboard()
-  // espera a ordem cronológica original (mesma ordem que abaParaJSON lia antes).
-  const movsCronologico = [...movimentacoes].reverse();
-
+  const movsTodas = abaParaJSON('MOVIMENTACOES', _MOV_LINHAS); marcar('sync:ler_movimentacoes');
+  const contas = listarContas(); marcar('sync:ler_contas');
+  const reservas = listarReservas(); marcar('sync:ler_reservas');
+  const cartoes = listarCartoes(); marcar('sync:ler_cartoes');
+  const dashboard = getDashboard({ movs: movsTodas, contas: contas, reservas: reservas, cartoes: cartoes }); marcar('sync:dashboard(calculo)');
+  const movimentacoes = listarMovimentacoes(null, movsTodas); marcar('sync:listar_movimentacoes');
+  const categorias = listarCategorias(); marcar('sync:ler_categorias');
+  const investimentos = listarInvestimentos(); marcar('sync:ler_investimentos');
   return {
-    dashboard: montarDashboard(contas, movsCronologico, reservas, cartoes),
-    contas,
-    movimentacoes,
-    categorias,
-    cartoes,
-    reservas,
-    investimentos
+    dashboard: dashboard,
+    contas: contas,
+    movimentacoes: movimentacoes,
+    categorias: categorias,
+    cartoes: cartoes,
+    reservas: reservas,
+    investimentos: investimentos
   };
 }
 
@@ -207,10 +352,11 @@ function listarInvestimentos() {
 
 function criarInvestimento(d) {
   const aba = getAba('INVESTIMENTOS');
+  garantirSaldoInicial('INVESTIMENTOS');
   const id = gerarId('INV');
   const valorAtual = parseNum(d.Valor_Atual);
   const metaValor = parseNum(d.Meta_Valor);
-  aba.appendRow([id, d.Nome || 'Novo Investimento', metaValor, valorAtual, d.Cor || '#0284c7', d.Icone || 'trending-up', d.Status || 'ATIVO']);
+  aba.appendRow([id, d.Nome || 'Novo Investimento', metaValor, valorAtual, d.Cor || '#0284c7', d.Icone || 'trending-up', d.Status || 'ATIVO', valorAtual]);
   return { sucesso: true, id, mensagem: 'Investimento cadastrado com sucesso!' };
 }
 
@@ -221,12 +367,22 @@ function atualizarInvestimento(id, d) {
   const idxId = h.indexOf('ID');
   for (let i = 1; i < rows.length; i++) {
     if (String(rows[i][idxId]) === String(id)) {
-      ['Nome', 'Meta_Valor', 'Valor_Atual', 'Cor', 'Icone', 'Status'].forEach(field => {
-        if (d[field] !== undefined) {
+      ['Nome', 'Meta_Valor', 'Cor', 'Icone', 'Status', 'Saldo_Inicial'].forEach(field => {
+        if (d[field] !== undefined && h.indexOf(field) >= 0) {
           const col = h.indexOf(field) + 1;
-          aba.getRange(i + 1, col).setValue(field.includes('Valor') ? parseNum(d[field]) : d[field]);
+          aba.getRange(i + 1, col).setValue(field.includes('Valor') || field === 'Saldo_Inicial' ? parseNum(d[field]) : d[field]);
         }
       });
+      // Valor_Atual informado na edição vira novo ponto de partida (Saldo_Inicial),
+      // descontando o efeito das movimentações, para o recálculo não desfazer a edição.
+      if (d.Valor_Atual !== undefined) {
+        const ef = calcularEfeitos();
+        garantirSaldoInicial('INVESTIMENTOS', ef);
+        const efeito = ef.alvos[String(id)] || 0;
+        const hh = aba.getRange(1, 1, 1, aba.getLastColumn()).getValues()[0];
+        aba.getRange(i + 1, hh.indexOf('Saldo_Inicial') + 1).setValue(parseNum(d.Valor_Atual) - efeito);
+      }
+      recalcularTodosSaldos();
       return { sucesso: true, mensagem: 'Investimento atualizado com sucesso!' };
     }
   }
@@ -295,8 +451,8 @@ function excluirConta(id) {
 }
 
 /* ── MOVIMENTAÇÕES ────────────────────────────────────────── */
-function listarMovimentacoes(f) {
-  let m = abaParaJSON('MOVIMENTACOES');
+function listarMovimentacoes(f, base) {
+  let m = base ? base.slice() : abaParaJSON('MOVIMENTACOES');
   if (f && f.tipo) m = m.filter(x => String(x.Tipo).toUpperCase() === String(f.tipo).toUpperCase());
   if (f && f.conta) m = m.filter(x => String(x.ID_Conta_Origem) === String(f.conta) || String(x.ID_Conta_Destino) === String(f.conta));
   if (f && f.status) m = m.filter(x => String(x.Status).toUpperCase() === String(f.status).toUpperCase());
@@ -318,7 +474,8 @@ function listarMovimentacoes(f) {
   return m.reverse();
 }
 
-function registrarMovimentacao(d) {
+function registrarMovimentacao(d, opcoes) {
+  const semRecalc = !!(opcoes && opcoes.semRecalc);
   const parcelas = parseInt(d.Parcelas || 1);
   const aba = getAba('MOVIMENTACOES');
 
@@ -352,10 +509,10 @@ function registrarMovimentacao(d) {
       ]);
       
       if (d.ID_Reserva) {
-        atualizarSaldoDestinoPorMovimentacao(d.ID_Reserva, d.Tipo, valorParcela);
+        atualizarSaldoDestinoPorMovimentacao(d.ID_Reserva, d.Tipo, valorParcela, d.Categoria);
       }
     }
-    recalcularTodosSaldos();
+    if (!semRecalc) recalcularTodosSaldos();
     return { sucesso: true, mensagem: `Lançamento registrado em ${parcelas} parcelas!` };
   }
 
@@ -366,6 +523,7 @@ function registrarMovimentacao(d) {
   const valor = parseNum(d.Valor);
   const status = d.Status || 'PAGO';
 
+  marcar('gravar:preparar');
   aba.appendRow([
     id, dt, hr, d.Tipo || 'SAIDA', d.Descricao || '', valor,
     d.ID_Conta_Origem || '', d.ID_Conta_Destino || '', d.Categoria || 'Geral',
@@ -373,22 +531,44 @@ function registrarMovimentacao(d) {
     d.Parcela_Info || '', d.ID_Reserva || '', d.Observacao || '', d.Operador || 'Sistema',
     d.KM || ''
   ]);
+  marcar('gravar:appendRow');
 
   if (d.ID_Reserva) {
-    atualizarSaldoDestinoPorMovimentacao(d.ID_Reserva, d.Tipo, valor);
+    atualizarSaldoDestinoPorMovimentacao(d.ID_Reserva, d.Tipo, valor, d.Categoria);
   }
 
-  recalcularTodosSaldos();
+  if (!semRecalc) recalcularTodosSaldos();
   return { sucesso: true, id, mensagem: 'Lançamento registrado com sucesso!' };
 }
 
-function atualizarSaldoDestinoPorMovimentacao(destinoId, tipoMov, valor) {
+// Transferência: grava saída + entrada e recalcula saldos uma única vez.
+function registrarTransferencia(d) {
+  const aba = getAba('MOVIMENTACOES');
+  const desc = d.Descricao || '';
+  const hr = horaHoje();
+  const linhas = [
+    ['SAIDA', d.Data_Origem, d.ID_Conta_Origem, d.ID_Conta_Destino, d.Status_Origem],
+    ['ENTRADA', d.Data_Destino, d.ID_Conta_Destino, d.ID_Conta_Origem, d.Status_Destino]
+  ].map(l => [
+    gerarId('MOV'), l[1] || dataHoje(), hr, l[0], desc, parseNum(d.Valor),
+    l[2] || '', l[3] || '', 'Transferência', 'PIX', l[4] || 'PAGO',
+    '', '', '', '', d.Operador || 'Sistema', ''
+  ]);
+  aba.getRange(aba.getLastRow() + 1, 1, linhas.length, linhas[0].length).setValues(linhas);
+  marcar('gravar:transferencia');
+  recalcularTodosSaldos();
+  return { sucesso: true, mensagem: 'Transferência realizada com sucesso!' };
+}
+
+function atualizarSaldoDestinoPorMovimentacao(destinoId, tipoMov, valor, categoria) {
   if (!destinoId) return;
   const destinoStr = String(destinoId);
-  if (destinoStr.startsWith('RSV_') || destinoStr.startsWith('RSV')) {
-    atualizarSaldoReservaPorMovimentacao(destinoId, tipoMov, valor);
-  } else if (destinoStr.startsWith('INV_') || destinoStr.startsWith('INV')) {
-    atualizarSaldoInvestimentoPorMovimentacao(destinoId, tipoMov, valor);
+  if (destinoStr.startsWith('RSV')) {
+    // Reservas são recalculadas por recalcularTodosSaldos() (Saldo_Inicial + movimentações).
+    return;
+  } else if (destinoStr.startsWith('INV')) {
+    // Investimentos também são recalculados por recalcularTodosSaldos().
+    return;
   }
 }
 
@@ -515,7 +695,9 @@ function excluirMovimentacao(id) {
 
 /* ── CARTÕES DE CRÉDITO & FATURAS ────────────────────────── */
 function listarCartoes() {
-  return abaParaJSON('CARTOES').filter(c => String(c.Ativo) !== 'false');
+  let d = lerCacheAba('CARTOES');
+  if (!d) { d = abaParaJSON('CARTOES'); gravarCacheAba('CARTOES', d); }
+  return d.filter(c => String(c.Ativo) !== 'false');
 }
 
 function criarCartao(d) {
@@ -588,8 +770,9 @@ function registrarCompraCartao(d) {
       Parcela_Info: `${p}/${parcelas}`,
       Data: dtStr,
       Observacao: d.Observacao || ''
-    });
+    }, { semRecalc: true });
   }
+  recalcularTodosSaldos();
   return { sucesso: true, mensagem: `Compra parcelada em ${parcelas}x registrada!` };
 }
 
@@ -600,10 +783,12 @@ function listarReservas() {
 
 function criarReserva(d) {
   const aba = getAba('RESERVAS');
+  garantirSaldoInicial('RESERVAS');
   const id = gerarId('RSV');
+  const saldoIni = parseNum(d.Valor_Atual);
   aba.appendRow([
-    id, d.Nome || 'Nova Reserva', parseNum(d.Meta_Valor), parseNum(d.Valor_Atual),
-    d.Cor || '#10b981', d.Icone || 'piggy-bank', 'EM_PROGRESSO'
+    id, d.Nome || 'Nova Reserva', parseNum(d.Meta_Valor), saldoIni,
+    d.Cor || '#10b981', d.Icone || 'piggy-bank', 'EM_PROGRESSO', saldoIni
   ]);
   return { sucesso: true, id, mensagem: 'Caixa reserva criada com sucesso!' };
 }
@@ -631,43 +816,25 @@ function atualizarReserva(id, d) {
 
   for (let i = 1; i < rows.length; i++) {
     if (String(rows[i][idxId]) === String(id)) {
-      ['Nome', 'Meta_Valor', 'Cor', 'Icone'].forEach(c => {
-        if (d[c] !== undefined) {
+      ['Nome', 'Meta_Valor', 'Cor', 'Icone', 'Saldo_Inicial'].forEach(c => {
+        if (d[c] !== undefined && h.indexOf(c) >= 0) {
           const col = h.indexOf(c) + 1;
           let val = d[c];
-          if (c === 'Meta_Valor') val = parseNum(val);
+          if (c === 'Meta_Valor' || c === 'Saldo_Inicial') val = parseNum(val);
           aba.getRange(i + 1, col).setValue(val);
         }
       });
+      if (d.Saldo_Inicial !== undefined) recalcularTodosSaldos();
       return { sucesso: true, mensagem: 'Reserva atualizada com sucesso!' };
     }
   }
   return { sucesso: false, mensagem: 'Reserva não encontrada.' };
 }
 
-function atualizarSaldoReservaPorMovimentacao(reservaId, tipoMov, valor) {
-  const aba = getAba('RESERVAS');
-  const rows = aba.getDataRange().getValues();
-  const h = rows[0];
-  const idxId = h.indexOf('ID');
-  const idxAtual = h.indexOf('Valor_Atual');
-
-  for (let i = 1; i < rows.length; i++) {
-    if (String(rows[i][idxId]) === String(reservaId)) {
-      let vAtual = parseNum(rows[i][idxAtual]);
-      if (tipoMov === 'SAIDA') {
-        vAtual += valor; // Aporte (depósito na reserva é saída da conta)
-      } else if (tipoMov === 'ENTRADA') {
-        vAtual = vAtual - valor; // Resgate (entrada na conta)
-      }
-      aba.getRange(i + 1, idxAtual + 1).setValue(vAtual);
-      break;
-    }
-  }
-}
-
 /* ── CATEGORIAS ─────────────────────────────────────────── */
 function listarCategorias() {
+  const emCache = lerCacheAba('CATEGORIAS');
+  if (emCache && emCache.length) return emCache;
   const aba = getAba('CATEGORIAS');
   const rows = aba.getDataRange().getValues();
   if (rows.length <= 1) {
@@ -683,7 +850,9 @@ function listarCategorias() {
     ];
     padroes.forEach(p => aba.appendRow(p));
   }
-  return abaParaJSON('CATEGORIAS');
+  const dados = abaParaJSON('CATEGORIAS');
+  gravarCacheAba('CATEGORIAS', dados);
+  return dados;
 }
 
 function criarCategoria(d) {
@@ -739,22 +908,6 @@ function listarUsuarios() {
   return abaParaJSON('USUARIOS');
 }
 
-function processarLogin(p) {
-  const login = String(p.user || '').trim();
-  const senha = String(p.pass || '').trim();
-  const usuarios = listarUsuarios();
-  const match = usuarios.find(u => u.Login === login && String(u.Senha) === senha);
-  if (!match) return { sucesso: false, mensagem: 'Usuário ou senha incorretos.' };
-
-  // Autentica e já devolve todos os dados iniciais na mesma execução do script,
-  // evitando uma segunda chamada (e um segundo cold start) só para carregar o app.
-  return {
-    sucesso: true,
-    usuario: { ID: match.ID, Nome: match.Nome, Login: match.Login, Cargo: match.Cargo },
-    dados: getDadosSincronizacaoCompleta()
-  };
-}
-
 function criarUsuario(d) {
   const aba = getAba('USUARIOS');
   const usrs = listarUsuarios();
@@ -767,23 +920,24 @@ function criarUsuario(d) {
 }
 
 /* ── DASHBOARD ───────────────────────────────────────────── */
-function getDashboard() {
-  const contas = listarContas();
-  const movs = abaParaJSON('MOVIMENTACOES');
-  const reservas = listarReservas();
-  const cartoes = listarCartoes();
-  return montarDashboard(contas, movs, reservas, cartoes);
-}
+// Leitura pura (não recalcula). `pre` permite reaproveitar leituras já feitas na mesma chamada.
+function getDashboard(pre) {
+  pre = pre || {};
+  const contas = pre.contas || listarContas();
+  const movs = pre.movs || abaParaJSON('MOVIMENTACOES');
+  const reservas = pre.reservas || listarReservas();
+  const cartoes = pre.cartoes || listarCartoes();
 
-function montarDashboard(contas, movs, reservas, cartoes) {
   const mesAtualStr = dataHoje().substring(0, 7); // yyyy-MM
 
-  const movsMes = movs.filter(m => formatarDataVal(m.Data).startsWith(mesAtualStr) && String(m.Status).toUpperCase() === 'PAGO');
+  // Transferências não entram em receitas/despesas (ehTransferencia / tipoEfetivo: regras únicas)
+  const movsMes = movs.filter(m => formatarDataVal(m.Data).startsWith(mesAtualStr) && String(m.Status).toUpperCase() === 'PAGO' && !ehTransferencia(m));
+  const tipoEf = tipoEfetivo;
 
-  const totalReceitasMes = movsMes.filter(m => String(m.Tipo).toUpperCase() === 'ENTRADA')
+  const totalReceitasMes = movsMes.filter(m => tipoEf(m) === 'ENTRADA')
                                   .reduce((s, m) => s + parseNum(m.Valor), 0);
 
-  const totalDespesasMes = movsMes.filter(m => String(m.Tipo).toUpperCase() === 'SAIDA')
+  const totalDespesasMes = movsMes.filter(m => tipoEf(m) === 'SAIDA')
                                   .reduce((s, m) => s + parseNum(m.Valor), 0);
 
   const saldoGeralContas = contas.reduce((s, c) => s + parseNum(c.Saldo_Atual), 0);
@@ -793,7 +947,7 @@ function montarDashboard(contas, movs, reservas, cartoes) {
 
   // Agrupamento por Categoria para gráfico
   const despesasPorCategoria = {};
-  movsMes.filter(m => String(m.Tipo).toUpperCase() === 'SAIDA').forEach(m => {
+  movsMes.filter(m => tipoEf(m) === 'SAIDA').forEach(m => {
     const cat = m.Categoria || 'Outros';
     despesasPorCategoria[cat] = (despesasPorCategoria[cat] || 0) + parseNum(m.Valor);
   });
@@ -819,6 +973,7 @@ function rotearEscrita(b) {
     case 'atualizar_conta':          return atualizarConta(b.id, b.dados);
     case 'excluir_conta':            return excluirConta(b.id);
     case 'registrar_movimentacao':   return registrarMovimentacao(b.dados);
+    case 'registrar_transferencia':  return registrarTransferencia(b.dados);
     case 'atualizar_movimentacao':   return atualizarMovimentacao(b.id, b.dados);
     case 'atualizar_movimentacao_lote': return atualizarMovimentacaoLote(b.ids, b.dados, b.mes);
     case 'atualizar_status_mov':     return atualizarStatusMovimentacao(b.id, b.status);
@@ -845,6 +1000,7 @@ function rotearEscrita(b) {
 }
 
 function doGet(e) {
+  iniciarMedicao();
   try {
     const p = e.parameter || {};
     let r;
@@ -853,13 +1009,43 @@ function doGet(e) {
     if (p.acao === 'escrever') {
       if (!p.payload) return out({ sucesso: false, mensagem: 'Payload ausente' }, p.callback);
       const body = JSON.parse(p.payload);
-      r = rotearEscrita(body);
+      const ACOES_MOV = ['registrar_movimentacao', 'registrar_transferencia', 'atualizar_movimentacao',
+                         'atualizar_movimentacao_lote', 'atualizar_status_mov', 'excluir_movimentacao'];
+      r = comLock(() => {
+        const res = rotearEscrita(body);
+        if (ACOES_MOV.indexOf(body.acao) < 0) limparCacheAbas();
+        // sync=1: devolve os dados atualizados na MESMA resposta (evita uma 2ª requisição),
+        // lidos dentro do lock, portanto consistentes com a gravação que acabou de ocorrer.
+        if (p.sync === '1' && res && res.sucesso && !/email|alerta/.test(String(body.acao))) {
+          res.sync_dados = getDadosSincronizacaoCompleta();
+          marcar('sync_apos_gravar');
+        }
+        return res;
+      });
       return out(r, p.callback);
     }
 
     switch (p.acao) {
       case 'dashboard':            r = { sucesso: true, dados: getDashboard() }; break;
-      case 'sincronizar_tudo':     r = { sucesso: true, dados: getDadosSincronizacaoCompleta() }; break;
+      case 'sincronizar_tudo': {
+        // Botão Sincronizar: recalcula dentro do lock e informa divergências corrigidas
+        let integridade = null;
+        if (p.recalcular === '1') {
+          limparCacheAbas();
+          const rc = comLock(() => ({ sucesso: true, div: recalcularTodosSaldos() }));
+          if (!rc.sucesso) { r = rc; break; }
+          integridade = rc.div;
+        }
+        const dados = getDadosSincronizacaoCompleta();
+        if (integridade) dados.integridade = integridade;
+        r = { sucesso: true, dados: dados };
+        break;
+      }
+      case 'verificar_integridade': {
+        const rc = comLock(() => ({ sucesso: true, div: recalcularTodosSaldos() }));
+        r = rc.sucesso ? { sucesso: true, dados: { divergencias: rc.div } } : rc;
+        break;
+      }
       case 'listar_contas':        r = { sucesso: true, dados: listarContas() }; break;
       case 'listar_movimentacoes': r = { sucesso: true, dados: listarMovimentacoes(p) }; break;
       case 'listar_cartoes':       r = { sucesso: true, dados: listarCartoes() }; break;
@@ -867,7 +1053,6 @@ function doGet(e) {
       case 'listar_investimentos': r = { sucesso: true, dados: listarInvestimentos() }; break;
       case 'listar_categorias':    r = { sucesso: true, dados: listarCategorias() }; break;
       case 'listar_usuarios':      r = { sucesso: true, dados: listarUsuarios() }; break;
-      case 'login':                r = processarLogin(p); break;
       case 'inicializar':
         ['CONTAS','MOVIMENTACOES','CARTOES','FATURAS','RESERVAS','INVESTIMENTOS','CATEGORIAS','USUARIOS'].forEach(n => getAba(n));
         listarCategorias(); // gera categorias padrão se vazias
@@ -883,15 +1068,18 @@ function doGet(e) {
 }
 
 function doPost(e) {
+  iniciarMedicao();
   try {
     const b = JSON.parse(e.postData.contents);
-    return out(rotearEscrita(b));
+    return out(comLock(() => rotearEscrita(b)));
   } catch (err) {
     return out({ sucesso: false, erro: err.message });
   }
 }
 
 function out(obj, callback) {
+  marcar('resto');
+  if (obj && typeof obj === 'object') obj._tempos = { servidor_ms: Date.now() - _T0, etapas: _TEMPOS };
   const json = JSON.stringify(obj);
   if (callback) {
     return ContentService
