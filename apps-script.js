@@ -26,7 +26,7 @@
 
 const HEADERS = {
   CONTAS:        ['ID','Nome','Tipo','Banco','Saldo_Inicial','Saldo_Atual','Cor','Ativo'],
-  MOVIMENTACOES: ['ID','Data','Hora','Tipo','Descricao','Valor','ID_Conta_Origem','ID_Conta_Destino','Categoria','Forma_Pagamento','Status','ID_Cartao','Parcela_Info','ID_Reserva','Observacao','Operador','KM'],
+  MOVIMENTACOES: ['ID','Data','Hora','Tipo','Descricao','Valor','ID_Conta_Origem','ID_Conta_Destino','Categoria','Forma_Pagamento','Status','ID_Cartao','Parcela_Info','ID_Reserva','Observacao','Operador','KM','Litros','Consumo_KWh'],
   CARTOES:       ['ID','Nome','Limite','Dia_Fechamento','Dia_Vencimento','ID_Conta_Pagamento','Cor','Ativo'],
   FATURAS:       ['ID','ID_Cartao','Mes_Ano','Valor_Total','Status','Data_Vencimento'],
   RESERVAS:      ['ID','Nome','Meta_Valor','Valor_Atual','Cor','Icone','Status','Saldo_Inicial'],
@@ -62,9 +62,21 @@ function getAba(nome) {
          .setBackground('#1e293b').setFontColor('#f8fafc').setFontWeight('bold');
       aba.setFrozenRows(1);
     }
+  } else if (HEADERS[nome] && !_ABAS_VERIFICADAS[nome]) {
+    // Migração: acrescenta colunas novas (KM, Litros, Consumo_KWh) em planilhas já existentes
+    _ABAS_VERIFICADAS[nome] = true;
+    const lastCol = Math.max(aba.getLastColumn(), 1);
+    const atuais = aba.getRange(1, 1, 1, lastCol).getValues()[0].map(String);
+    HEADERS[nome].forEach(hd => {
+      if (atuais.indexOf(hd) < 0) {
+        aba.getRange(1, atuais.length + 1).setValue(hd).setBackground('#1e293b').setFontColor('#f8fafc').setFontWeight('bold');
+        atuais.push(hd);
+      }
+    });
   }
   return aba;
 }
+var _ABAS_VERIFICADAS = {};
 
 function parseNum(val) {
   if (typeof val === 'number') return isNaN(val) ? 0 : val;
@@ -505,7 +517,9 @@ function registrarMovimentacao(d, opcoes) {
         d.ID_Conta_Origem || '', d.ID_Conta_Destino || '', d.Categoria || 'Geral',
         d.Forma_Pagamento || 'PIX', status, d.ID_Cartao || '',
         `${p}/${parcelas}`, d.ID_Reserva || '', d.Observacao || '', d.Operador || 'Sistema',
-        (p === 1 ? (d.KM || '') : '') // KM somente na 1a parcela
+        (p === 1 ? (d.KM || '') : ''), // KM somente na 1a parcela
+        (p === 1 ? (d.Litros || '') : ''),
+        (p === 1 ? (d.Consumo_KWh || '') : '')
       ]);
       
       if (d.ID_Reserva) {
@@ -529,7 +543,7 @@ function registrarMovimentacao(d, opcoes) {
     d.ID_Conta_Origem || '', d.ID_Conta_Destino || '', d.Categoria || 'Geral',
     d.Forma_Pagamento || 'PIX', status, d.ID_Cartao || '',
     d.Parcela_Info || '', d.ID_Reserva || '', d.Observacao || '', d.Operador || 'Sistema',
-    d.KM || ''
+    d.KM || '', d.Litros || '', d.Consumo_KWh || ''
   ]);
   marcar('gravar:appendRow');
 
@@ -601,7 +615,7 @@ function atualizarMovimentacao(id, d) {
 
   for (let i = 1; i < rows.length; i++) {
     if (String(rows[i][idxId]) === String(id)) {
-      ['Tipo', 'Data', 'Descricao', 'Valor', 'ID_Conta_Origem', 'ID_Conta_Destino', 'Categoria', 'Forma_Pagamento', 'Status', 'ID_Cartao', 'Parcela_Info', 'ID_Reserva', 'Observacao', 'KM'].forEach(c => {
+      ['Tipo', 'Data', 'Descricao', 'Valor', 'ID_Conta_Origem', 'ID_Conta_Destino', 'Categoria', 'Forma_Pagamento', 'Status', 'ID_Cartao', 'Parcela_Info', 'ID_Reserva', 'Observacao', 'KM', 'Litros', 'Consumo_KWh'].forEach(c => {
         if (d[c] !== undefined) {
           const col = h.indexOf(c) + 1;
           let val = d[c];
@@ -641,7 +655,7 @@ function atualizarMovimentacaoLote(ids, d, mes) {
       if (!dataLinha.startsWith(filtrarMes)) continue;
     }
 
-    ['Tipo', 'Data', 'Descricao', 'Valor', 'ID_Conta_Origem', 'ID_Conta_Destino', 'Categoria', 'Forma_Pagamento', 'Status', 'ID_Cartao', 'Parcela_Info', 'ID_Reserva', 'Observacao', 'KM'].forEach(c => {
+    ['Tipo', 'Data', 'Descricao', 'Valor', 'ID_Conta_Origem', 'ID_Conta_Destino', 'Categoria', 'Forma_Pagamento', 'Status', 'ID_Cartao', 'Parcela_Info', 'ID_Reserva', 'Observacao', 'KM', 'Litros', 'Consumo_KWh'].forEach(c => {
       if (d[c] !== undefined) {
         const colIdx = h.indexOf(c);
         let val = d[c];

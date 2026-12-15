@@ -171,10 +171,13 @@ const app = {
       'cartoes': 'Cartões & Faturas',
       'reservas': 'Caixas Reservas',
       'investimentos': 'Ações / Investimentos',
+      'consumo': 'Consumo (Energia / Carro)',
       'categorias': 'Categorias',
       'configuracoes': 'Configurações'
     };
     document.getElementById('page-title').innerText = titles[route] || 'FIN';
+
+    if (route === 'consumo') this.renderConsumo();
 
     if (route === 'configuracoes') {
       document.getElementById('input-api-url').value = SCRIPT_URL;
@@ -768,10 +771,15 @@ const app = {
     }
 
     // Mostrar coluna KM apenas se algum lançamento tiver KM
-    const temKM = movs.some(m => m.KM && String(m.KM).trim() !== '');
-    const thKM = document.getElementById('th-km');
-    if (thKM) thKM.style.display = temKM ? '' : 'none';
-    const colspan = temKM ? 10 : 9;
+    const tem = (campo) => movs.some(m => m[campo] && String(m[campo]).trim() !== '');
+    const temKM = tem('KM'), temLitros = tem('Litros'), temKWh = tem('Consumo_KWh');
+    [['th-km', temKM], ['th-litros', temLitros], ['th-kwh', temKWh]].forEach(([id, on]) => {
+      const th = document.getElementById(id);
+      if (th) th.style.display = on ? '' : 'none';
+    });
+    const colspan = 9 + (temKM ? 1 : 0) + (temLitros ? 1 : 0) + (temKWh ? 1 : 0);
+    const badge = (v, un) => v && String(v).trim() !== ''
+      ? `<span style="font-size:0.8rem;background:var(--bg-app);padding:2px 6px;border-radius:4px;">${Number(String(v).replace(',', '.')).toLocaleString('pt-BR')} ${un}</span>` : '-';
 
     movs.forEach(m => {
       const conta = this.data.contas.find(c => c.ID === m.ID_Conta_Origem) || this.data.reservas.find(r => r.ID === m.ID_Reserva) || { Nome: '-' };
@@ -796,7 +804,9 @@ const app = {
           <td>${this.formatarData(m.Data)}</td>
           <td><strong>${m.Descricao}</strong></td>
           <td><span class="category-tag" style="background:${categoria.Cor};"><i data-lucide="${categoria.Icone || 'tag'}" style="width:14px; height:14px;"></i></span>${m.Categoria}</td>
-          ${temKM ? `<td>${m.KM ? `<span style="font-size:0.8rem;background:var(--bg-app);padding:2px 6px;border-radius:4px;">🗘️ ${Number(m.KM).toLocaleString('pt-BR')} km</span>` : '-'}</td>` : ''}
+          ${temKM ? `<td>${badge(m.KM, 'km')}</td>` : ''}
+          ${temLitros ? `<td>${badge(m.Litros, 'L')}</td>` : ''}
+          ${temKWh ? `<td>${badge(m.Consumo_KWh, 'kWh')}</td>` : ''}
           <td>${cartao.Nome !== '-' ? '<i data-lucide="credit-card" style="width:14px; margin-right:5px; vertical-align:bottom;"></i>'+cartao.Nome : '-'}</td>
           <td>${m.Parcela_Info || '-'}</td>
           <td>${conta.Nome}</td>
@@ -1453,10 +1463,12 @@ const app = {
     const catSelect = document.getElementById('lanc-categoria');
     const categoriaNome = catSelect.options[catSelect.selectedIndex]?.text || '';
     
-    // KM como campo separado — NAO mistura com a descricao
-    const kmValor = (categoriaNome.toUpperCase() === 'CARRO')
-      ? (document.getElementById('lanc-km')?.value.trim() || '')
-      : '';
+    // KM / Litros / KWh como campos separados — NAO misturam com a descricao
+    const ehCarro = categoriaNome.toUpperCase() === 'CARRO';
+    const ehEnergia = this.ehCategoriaEnergia(categoriaNome);
+    const kmValor = ehCarro ? (document.getElementById('lanc-km')?.value.trim() || '') : '';
+    const litrosValor = ehCarro ? (document.getElementById('lanc-litros')?.value.trim() || '') : '';
+    const kwhValor = ehEnergia ? (document.getElementById('lanc-kwh')?.value.trim() || '') : '';
 
     const payload = {
       acao: 'registrar_movimentacao',
@@ -1470,7 +1482,9 @@ const app = {
         Status: document.getElementById('lanc-status').value,
         ID_Cartao: document.getElementById('lanc-cartao').value,
         Parcelas: document.getElementById('lanc-parcelas').value,
-        KM: kmValor
+        KM: kmValor,
+        Litros: litrosValor,
+        Consumo_KWh: kwhValor
       }
     };
 
@@ -1484,7 +1498,7 @@ const app = {
     // UX Otimizado: Fecha modal imediatamente, reseta formulário e simula sucesso instantâneo
     this.fecharModal('modal-lancamento');
     document.getElementById('form-lancamento').reset();
-    document.getElementById('grupo-km').style.display = 'none';
+    ['grupo-km', 'grupo-litros', 'grupo-kwh'].forEach(g => { const el = document.getElementById(g); if (el) el.style.display = 'none'; });
     this.mostrarToast('Sincronizando com a nuvem...', 'info');
     
     // Libera o botão silenciosamente
@@ -1513,6 +1527,10 @@ const app = {
     document.getElementById('edit-status').value = String(mov.Status).toUpperCase();
     document.getElementById('edit-cartao').value = mov.ID_Cartao || '';
     document.getElementById('edit-parcelas').value = mov.Parcela_Info || '1';
+    document.getElementById('edit-km').value = mov.KM || '';
+    document.getElementById('edit-litros').value = mov.Litros || '';
+    document.getElementById('edit-kwh').value = mov.Consumo_KWh || '';
+    this.verificarCategoriaCarro(document.getElementById('edit-categoria'), 'edit', true);
     this.abrirModal('modal-lancamento-editar');
   },
 
@@ -1532,9 +1550,20 @@ const app = {
         ID_Conta_Origem: document.getElementById('edit-conta').value,
         Categoria: document.getElementById('edit-categoria').value,
         Status: document.getElementById('edit-status').value,
-        ID_Cartao: document.getElementById('edit-cartao').value
+        ID_Cartao: document.getElementById('edit-cartao').value,
+        KM: '', Litros: '', Consumo_KWh: ''
       }
     };
+    {
+      const sel = document.getElementById('edit-categoria');
+      const nomeCat = sel.options[sel.selectedIndex]?.text || '';
+      if (nomeCat.toUpperCase() === 'CARRO') {
+        payload.dados.KM = document.getElementById('edit-km').value.trim();
+        payload.dados.Litros = document.getElementById('edit-litros').value.trim();
+      } else if (this.ehCategoriaEnergia(nomeCat)) {
+        payload.dados.Consumo_KWh = document.getElementById('edit-kwh').value.trim();
+      }
+    }
 
     const contaSel = document.getElementById('edit-conta').value;
     if (contaSel.startsWith('RSV')) {
@@ -1662,14 +1691,34 @@ const app = {
         Icone: document.getElementById('cat-icone').value
       }
     };
+    // UX otimizado (igual aos lançamentos): fecha o modal na hora, atualiza a lista local
+    // e sincroniza com a nuvem em segundo plano.
+    const btn = document.querySelector('#form-categoria button[type="submit"]');
+    if (btn) btn.disabled = true;
+    const d = payload.dados;
+    if (id) {
+      const c = this.data.categorias.find(x => x.ID === id);
+      if (c) Object.assign(c, d);
+    } else {
+      this.data.categorias.push({ ID: 'TMP_' + Date.now(), ...d });
+    }
+    this.fecharModal('modal-categoria');
+    document.getElementById('form-categoria').reset();
+    document.getElementById('cat-id').value = '';
+    document.getElementById('titulo-modal-categoria').innerText = 'Nova Categoria';
+    this.renderCategorias();
+    this.preencherSelects();
+    if (window.lucide) lucide.createIcons();
+    if (btn) btn.disabled = false;
+    this.mostrarToast('Sincronizando com a nuvem...', 'info');
+
     this.requestEscrita(payload).then(res => {
-      this.mostrarToast(res.mensagem, 'success');
-      this.fecharModal('modal-categoria');
-      document.getElementById('form-categoria').reset();
-      document.getElementById('cat-id').value = '';
-      document.getElementById('titulo-modal-categoria').innerText = 'Nova Categoria';
+      this.mostrarToast(res.mensagem || 'Categoria salva!', 'success');
       this.carregarDadosIniciais();
-    }).catch(err => this.mostrarToast(err, 'error'));
+    }).catch(err => {
+      this.mostrarToast('Erro ao salvar: ' + err, 'error');
+      this.carregarDadosIniciais(); // desfaz a alteração otimista
+    });
   },
 
   editarCategoria(id) {
@@ -2339,19 +2388,107 @@ const app = {
     }
   },
 
-  verificarCategoriaCarro(selectEl, grupoKmId) {
+  ehCategoriaEnergia(nome) {
+    const n = String(nome || '').trim().toUpperCase().normalize('NFD').replace(/[̀-ͯ]/g, '');
+    return n === 'ENERGIA' || n === 'ENERGIA ELETRICA' || n === 'LUZ';
+  },
+
+  // prefixo: 'lanc' (novo lançamento) ou 'edit' (edição). Mostra KM+Litros para CARRO e Consumo KWh para Energia.
+  verificarCategoriaCarro(selectEl, prefixo, manterValores) {
     if (!selectEl) return;
+    const p = prefixo === 'edit' ? 'edit' : 'lanc';
+    const g = (n) => document.getElementById(p === 'edit' ? `edit-grupo-${n}` : `grupo-${n}`);
     const nomeCat = selectEl.options[selectEl.selectedIndex]?.text || '';
-    const divKm = document.getElementById(grupoKmId);
-    if (divKm) {
-      if (nomeCat.toUpperCase() === 'CARRO') {
-        divKm.style.display = 'flex';
-      } else {
-        divKm.style.display = 'none';
-        const inputKm = document.getElementById('lanc-km');
-        if (inputKm) inputKm.value = '';
-      }
+    const carro = nomeCat.toUpperCase() === 'CARRO';
+    const energia = this.ehCategoriaEnergia(nomeCat);
+    const mostrar = (el, on, inputId) => {
+      if (!el) return;
+      el.style.display = on ? 'flex' : 'none';
+      if (!on && !manterValores) { const inp = document.getElementById(inputId); if (inp) inp.value = ''; }
+    };
+    mostrar(g('km'), carro, `${p}-km`);
+    mostrar(g('litros'), carro, `${p}-litros`);
+    mostrar(g('kwh'), energia, `${p}-kwh`);
+  },
+
+  limparFiltroConsumo() {
+    document.getElementById('cons-de').value = '';
+    document.getElementById('cons-ate').value = '';
+    this.renderConsumo();
+  },
+
+  // Relatório de consumo: Energia (KWh por mês) e Carro (KM/L e custo por KM)
+  renderConsumo() {
+    const box = document.getElementById('consumo-conteudo');
+    if (!box) return;
+    const de = document.getElementById('cons-de')?.value || '';
+    const ate = document.getElementById('cons-ate')?.value || '';
+    const fmt = (n, d = 2) => Number(n).toLocaleString('pt-BR', { minimumFractionDigits: d, maximumFractionDigits: d });
+    const brl = (n) => 'R$ ' + fmt(n);
+    const num = (v) => { const n = Number(String(v).replace(',', '.')); return isNaN(n) ? 0 : n; };
+    const dia = (m) => String(m.Data || '').substring(0, 10);
+    const noPeriodo = (m) => (!de || dia(m) >= de) && (!ate || dia(m) <= ate);
+    const todas = this.data.movimentacoes || [];
+    const nomeMes = (ym) => { const [y, mo] = ym.split('-'); return `${mo}/${y}`; };
+
+    // ---- ENERGIA ----
+    const energia = todas.filter(m => this.ehCategoriaEnergia(m.Categoria) && num(m.Consumo_KWh) > 0 && noPeriodo(m))
+      .sort((a, b) => dia(a).localeCompare(dia(b)));
+    const porMes = {};
+    energia.forEach(m => {
+      const k = dia(m).substring(0, 7);
+      porMes[k] = porMes[k] || { kwh: 0, valor: 0 };
+      porMes[k].kwh += num(m.Consumo_KWh);
+      porMes[k].valor += num(m.Valor);
+    });
+    const meses = Object.keys(porMes).sort();
+    let htmlEnergia = '';
+    if (!meses.length) {
+      htmlEnergia = '<p style="padding:16px;color:var(--text-secondary);">Nenhum lançamento de Energia com Consumo KWh no período.</p>';
+    } else {
+      const linhas = meses.map((k, i) => {
+        const cur = porMes[k], prev = i > 0 ? porMes[meses[i - 1]] : null;
+        let varTxt = '-';
+        if (prev && prev.kwh > 0) {
+          const v = (cur.kwh - prev.kwh) / prev.kwh * 100;
+          varTxt = `<span style="color:${v > 0 ? 'var(--danger, #ef4444)' : 'var(--success, #10b981)'};">${v > 0 ? '▲' : '▼'} ${fmt(Math.abs(v), 1)}%</span>`;
+        }
+        return `<tr><td>${nomeMes(k)}</td><td>${fmt(cur.kwh)} kWh</td><td>${brl(cur.valor)}</td><td>${brl(cur.valor / cur.kwh)}</td><td>${varTxt}</td></tr>`;
+      }).join('');
+      const totK = meses.reduce((a, k) => a + porMes[k].kwh, 0), totV = meses.reduce((a, k) => a + porMes[k].valor, 0);
+      htmlEnergia = `<div class="table-container"><table class="table"><thead><tr><th>Mês</th><th>Consumo</th><th>Gasto</th><th>R$/kWh</th><th>Variação vs mês anterior</th></tr></thead><tbody>${linhas}</tbody>
+        <tfoot><tr><td><b>Total / Média</b></td><td><b>${fmt(totK)} kWh</b> (média ${fmt(totK / meses.length)}/mês)</td><td><b>${brl(totV)}</b></td><td><b>${brl(totV / totK)}</b></td><td></td></tr></tfoot></table></div>`;
     }
+
+    // ---- CARRO ----
+    const carroTodos = todas.filter(m => String(m.Categoria || '').toUpperCase() === 'CARRO')
+      .sort((a, b) => dia(a).localeCompare(dia(b)));
+    // Abastecimentos = lançamentos com KM e Litros. Método tanque cheio: litros do abastecimento ÷ KM rodados desde o anterior.
+    const abast = carroTodos.filter(m => num(m.KM) > 0 && num(m.Litros) > 0);
+    const trechos = [];
+    for (let i = 1; i < abast.length; i++) {
+      const km = num(abast[i].KM) - num(abast[i - 1].KM);
+      if (km <= 0) continue;
+      const l = num(abast[i].Litros);
+      trechos.push({ data: dia(abast[i]), km, litros: l, valor: num(abast[i].Valor), kml: km / l, custoKm: num(abast[i].Valor) / km, kmFinal: num(abast[i].KM) });
+    }
+    const trechosPer = trechos.filter(t => (!de || t.data >= de) && (!ate || t.data <= ate));
+    let htmlCarro = '';
+    if (!trechosPer.length) {
+      htmlCarro = '<p style="padding:16px;color:var(--text-secondary);">Sem dados suficientes: são necessários ao menos 2 abastecimentos (categoria CARRO com KM e Litros) no período.</p>';
+    } else {
+      const ultimo = trechosPer[trechosPer.length - 1];
+      const tKm = trechosPer.reduce((a, t) => a + t.km, 0), tL = trechosPer.reduce((a, t) => a + t.litros, 0), tV = trechosPer.reduce((a, t) => a + t.valor, 0);
+      const cards = `<div class="grid-cards" style="margin-bottom:16px;">
+        <div class="card"><div style="color:var(--text-secondary);">Último abastecimento</div><h2>${fmt(ultimo.kml)} km/L</h2><small>${fmt(ultimo.km, 0)} km com ${fmt(ultimo.litros)} L</small></div>
+        <div class="card"><div style="color:var(--text-secondary);">Média do período</div><h2>${fmt(tKm / tL)} km/L</h2><small>${fmt(tKm, 0)} km • ${fmt(tL)} L</small></div>
+        <div class="card"><div style="color:var(--text-secondary);">Custo por KM</div><h2>${brl(tV / tKm)}</h2><small>Combustível: ${brl(tV)}</small></div></div>`;
+      const linhas = trechosPer.slice().reverse().map(t => `<tr><td>${t.data.split('-').reverse().join('/')}</td><td>${fmt(t.kmFinal, 0)} km</td><td>${fmt(t.km, 0)} km</td><td>${fmt(t.litros)} L</td><td>${brl(t.valor)}</td><td><b>${fmt(t.kml)} km/L</b></td><td>${brl(t.custoKm)}</td></tr>`).join('');
+      htmlCarro = cards + `<div class="table-container"><table class="table"><thead><tr><th>Data</th><th>Odômetro</th><th>KM rodados</th><th>Litros</th><th>Valor</th><th>km/L</th><th>R$/km</th></tr></thead><tbody>${linhas}</tbody></table></div>`;
+    }
+
+    box.innerHTML = `<h3 style="margin:8px 0 12px;">⚡ Energia Elétrica</h3>${htmlEnergia}
+      <h3 style="margin:28px 0 12px;">🚗 Carro — Consumo de Combustível</h3>${htmlCarro}`;
   }
 
 };
