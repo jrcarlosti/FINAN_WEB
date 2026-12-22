@@ -116,6 +116,8 @@ const app = {
     document.getElementById('btn-toggle-theme').addEventListener('click', () => {
       document.body.classList.toggle('theme-light');
       document.body.classList.toggle('theme-dark');
+      // Recria o gráfico de categorias com as cores do novo tema (legenda, borda das fatias)
+      if (this.data.dashboard) this.renderDashboard();
     });
 
     // Ocultar valores toggle (CSS blur instantâneo)
@@ -131,15 +133,16 @@ const app = {
       if (this.chartContas) this.chartContas.update();
       if (this.chartFluxoResumo) this.chartFluxoResumo.update();
       if (this.chartCartoesCredito) this.chartCartoesCredito.update();
+      if (this.chartContasView) this.chartContasView.update();
+      if (this.chartReservasView) this.chartReservasView.update();
+      if (this.chartInvestimentosView) this.chartInvestimentosView.update();
       // Atualizar totais exibidos nos cards de gráfico
-      const totalContasEl = document.getElementById('fluxo-contas-total');
-      if (totalContasEl && totalContasEl.dataset.valor !== undefined) {
-        totalContasEl.innerText = this.ocultarValoresGraficos ? '••••' : this.formatarMoeda(Number(totalContasEl.dataset.valor));
-      }
-      const totalCartoesEl = document.getElementById('fluxo-cartoes-total');
-      if (totalCartoesEl && totalCartoesEl.dataset.valor !== undefined) {
-        totalCartoesEl.innerText = this.ocultarValoresGraficos ? '••••' : this.formatarMoeda(Number(totalCartoesEl.dataset.valor));
-      }
+      ['fluxo-contas-total', 'fluxo-cartoes-total', 'contas-view-total', 'reservas-view-total', 'investimentos-view-total'].forEach(id => {
+        const el = document.getElementById(id);
+        if (el && el.dataset.valor !== undefined) {
+          el.innerText = this.ocultarValoresGraficos ? '••••' : this.formatarMoeda(Number(el.dataset.valor));
+        }
+      });
     });
 
     // Filtrar categorias quando o Tipo for alterado nos modais de lançamento/edição
@@ -511,28 +514,40 @@ const app = {
 
       const totalDespesas = values.reduce((a, b) => a + b, 0);
 
+      // Cores lidas do tema ATUAL (CSS), em vez de fixas: a legenda sempre
+      // fica legível, tanto no tema claro quanto no escuro.
+      const estiloTema = getComputedStyle(document.body);
+      const corTextoLegenda = estiloTema.getPropertyValue('--text-primary').trim() || '#e2e8f0';
+      const corFundoFatia = estiloTema.getPropertyValue('--bg-card').trim() || '#1e293b';
+      const paletaCategorias = ['#6366f1', '#f59e0b', '#10b981', '#ef4444', '#06b6d4', '#8b5cf6', '#ec4899', '#64748b'];
+
       this.chartCategorias = new Chart(ctx, {
         type: 'doughnut',
         data: {
           labels: labels,
           datasets: [{
             data: values,
-            backgroundColor: ['#ef4444', '#f59e0b', '#3b82f6', '#8b5cf6', '#10b981', '#64748b', '#06b6d4', '#f97316'],
-            borderWidth: 2,
-            borderColor: '#1e293b'
+            backgroundColor: paletaCategorias,
+            borderWidth: 3,
+            borderColor: corFundoFatia,
+            hoverBorderWidth: 3,
+            hoverOffset: 10
           }]
         },
         options: {
           responsive: true, maintainAspectRatio: false,
-          plugins: { 
+          cutout: '70%',
+          plugins: {
             legend: {
               position: 'right',
               labels: {
-                color: '#e2e8f0',
+                color: corTextoLegenda,
                 font: { size: 13, weight: '600' },
                 padding: 18,
-                boxWidth: 14,
-                boxHeight: 14,
+                boxWidth: 12,
+                boxHeight: 12,
+                usePointStyle: true,
+                pointStyle: 'circle',
                 generateLabels: function(chart) {
                   const data = chart.data;
                   return data.labels.map((label, i) => {
@@ -542,10 +557,21 @@ const app = {
                       text: `${label}  ${pct}%`,
                       fillStyle: data.datasets[0].backgroundColor[i],
                       strokeStyle: data.datasets[0].backgroundColor[i],
+                      fontColor: corTextoLegenda,
                       hidden: false,
                       index: i
                     };
                   });
+                }
+              }
+            },
+            tooltip: {
+              callbacks: {
+                label: function(context) {
+                  if (app.ocultarValoresGraficos) return ' ••••';
+                  const val = Number(context.parsed) || 0;
+                  const pct = totalDespesas > 0 ? ((val / totalDespesas) * 100).toFixed(1) : 0;
+                  return ` ${app.formatarMoeda(val)}  (${pct}%)`;
                 }
               }
             },
@@ -693,17 +719,23 @@ const app = {
     });
     lucide.createIcons();
 
-    // Gráfico: Fluxo de Caixa por Conta (inclui Total)
+    // Gráfico: Fluxo de Caixa por Conta — total no cabeçalho, igual ao da aba Fluxo de Caixa
     const ctxContasView = document.getElementById('chart-contas-view');
+    const totalContasViewEl = document.getElementById('contas-view-total');
     if (ctxContasView) {
       if (this.chartContasView) this.chartContasView.destroy();
 
       const contasSorted = [...this.data.contas].sort((a, b) => Number(b.Saldo_Atual) - Number(a.Saldo_Atual));
       const totalGeral = contasSorted.reduce((acc, c) => acc + Number(c.Saldo_Atual), 0);
 
-      const labels = ['Total', ...contasSorted.map(c => c.Nome)];
-      const data = [totalGeral, ...contasSorted.map(c => Number(c.Saldo_Atual))];
-      const bgColors = ['#3b82f6', ...contasSorted.map(c => c.Cor || (Number(c.Saldo_Atual) < 0 ? '#ef4444' : '#3b82f6'))];
+      if (totalContasViewEl) {
+        totalContasViewEl.dataset.valor = totalGeral;
+        totalContasViewEl.innerText = this.ocultarValoresGraficos ? '••••' : this.formatarMoeda(totalGeral);
+      }
+
+      const labels = contasSorted.map(c => c.Nome);
+      const data = contasSorted.map(c => Number(c.Saldo_Atual));
+      const bgColors = contasSorted.map(c => c.Cor || (Number(c.Saldo_Atual) < 0 ? '#ef4444' : '#3b82f6'));
 
       this.chartContasView = new Chart(ctxContasView, {
         type: 'bar',
@@ -1050,17 +1082,23 @@ const app = {
     });
     lucide.createIcons();
 
-    // Gráfico: Reservas — inclui total e ordena do maior para o menor (esquerda -> direita)
+    // Gráfico: Reservas — total no cabeçalho, igual ao de Fluxo de Caixa por Conta; ordena do maior para o menor
     const ctxRes = document.getElementById('chart-reservas-view');
+    const totalReservasViewEl = document.getElementById('reservas-view-total');
     if (ctxRes) {
       if (this.chartReservasView) this.chartReservasView.destroy();
 
       const reservasSorted = [...this.data.reservas].sort((a, b) => Number(b.Valor_Atual) - Number(a.Valor_Atual));
       const totalReservas = reservasSorted.reduce((acc, r) => acc + Number(r.Valor_Atual), 0);
 
-      const labels = ['Total', ...reservasSorted.map(r => r.Nome)];
-      const data = [totalReservas, ...reservasSorted.map(r => Number(r.Valor_Atual))];
-      const bgColors = ['#3b82f6', ...reservasSorted.map(r => r.Cor || '#10b981')];
+      if (totalReservasViewEl) {
+        totalReservasViewEl.dataset.valor = totalReservas;
+        totalReservasViewEl.innerText = this.ocultarValoresGraficos ? '••••' : this.formatarMoeda(totalReservas);
+      }
+
+      const labels = reservasSorted.map(r => r.Nome);
+      const data = reservasSorted.map(r => Number(r.Valor_Atual));
+      const bgColors = reservasSorted.map(r => r.Cor || '#10b981');
 
       this.chartReservasView = new Chart(ctxRes, {
         type: 'bar',
@@ -1087,10 +1125,16 @@ const app = {
     if (!container) return;
     container.innerHTML = '';
 
+    const totalInvestimentosViewEl = document.getElementById('investimentos-view-total');
+
     if (!this.data.investimentos || this.data.investimentos.length === 0) {
       if (this.chartInvestimentosView) {
         this.chartInvestimentosView.destroy();
         this.chartInvestimentosView = null;
+      }
+      if (totalInvestimentosViewEl) {
+        totalInvestimentosViewEl.dataset.valor = 0;
+        totalInvestimentosViewEl.innerText = this.ocultarValoresGraficos ? '••••' : this.formatarMoeda(0);
       }
       const ctx = document.getElementById('chart-investimentos-view');
       if (ctx) {
@@ -1124,14 +1168,19 @@ const app = {
     const totalInvestimentos = valores.reduce((acc, value) => acc + value, 0);
     const cores = this.data.investimentos.map(i => i.Cor || '#3b82f6');
 
+    if (totalInvestimentosViewEl) {
+      totalInvestimentosViewEl.dataset.valor = totalInvestimentos;
+      totalInvestimentosViewEl.innerText = this.ocultarValoresGraficos ? '••••' : this.formatarMoeda(totalInvestimentos);
+    }
+
     if (this.chartInvestimentosView) this.chartInvestimentosView.destroy();
     const ctx = document.getElementById('chart-investimentos-view');
     if (ctx) {
       this.chartInvestimentosView = new Chart(ctx, {
         type: 'bar',
         data: {
-          labels: ['Total', ...labels],
-          datasets: [{ label: 'Valor', data: [totalInvestimentos, ...valores], backgroundColor: ['#2563eb', ...cores], borderRadius: 6 }]
+          labels: labels,
+          datasets: [{ label: 'Valor', data: valores, backgroundColor: cores, borderRadius: 6 }]
         },
         options: {
           responsive: true,
