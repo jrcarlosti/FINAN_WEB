@@ -9,7 +9,6 @@ const app = {
     categorias: [],
     investimentos: []
   },
-  chartCategorias: null,
   chartEvolucao: null,
   chartContas: null,
   chartCartoesCredito: null,
@@ -128,7 +127,6 @@ const app = {
       ic.setAttribute('data-lucide', this.ocultarValoresGraficos ? 'eye-off' : 'eye');
       lucide.createIcons();
       // Atualizar datalabels dos gráficos
-      if (this.chartCategorias) this.chartCategorias.update();
       if (this.chartEvolucao) this.chartEvolucao.update();
       if (this.chartContas) this.chartContas.update();
       if (this.chartFluxoResumo) this.chartFluxoResumo.update();
@@ -499,96 +497,43 @@ const app = {
       }
     }
 
-    // Renderizar gráfico categorias
-    const ctx = document.getElementById('chart-categorias');
-    if(ctx) {
-      if(this.chartCategorias) this.chartCategorias.destroy();
-      
-      const labels = Object.keys(despesasPorCategoria);
-      const values = Object.values(despesasPorCategoria);
-      
-      if(labels.length === 0) {
-        labels.push('Sem despesas');
-        values.push(1);
-      }
+    // Renderizar Despesas por Categoria como barras ranqueadas (maior → menor),
+    // em vez de rosca: mais legível com muitas categorias e fatias pequenas.
+    const listaCategorias = document.getElementById('categorias-lista');
+    if (listaCategorias) {
+      let entradas = Object.entries(despesasPorCategoria).sort((a, b) => b[1] - a[1]);
 
-      const totalDespesas = values.reduce((a, b) => a + b, 0);
-
-      // Cores lidas do tema ATUAL (CSS), em vez de fixas: a legenda sempre
-      // fica legível, tanto no tema claro quanto no escuro.
-      const estiloTema = getComputedStyle(document.body);
-      const corTextoLegenda = estiloTema.getPropertyValue('--text-primary').trim() || '#e2e8f0';
-      const corFundoFatia = estiloTema.getPropertyValue('--bg-card').trim() || '#1e293b';
-      const paletaCategorias = ['#6366f1', '#f59e0b', '#10b981', '#ef4444', '#06b6d4', '#8b5cf6', '#ec4899', '#64748b'];
-
-      this.chartCategorias = new Chart(ctx, {
-        type: 'doughnut',
-        data: {
-          labels: labels,
-          datasets: [{
-            data: values,
-            backgroundColor: paletaCategorias,
-            borderWidth: 3,
-            borderColor: corFundoFatia,
-            hoverBorderWidth: 3,
-            hoverOffset: 10
-          }]
-        },
-        options: {
-          responsive: true, maintainAspectRatio: false,
-          cutout: '70%',
-          plugins: {
-            legend: {
-              position: 'right',
-              labels: {
-                color: corTextoLegenda,
-                font: { size: 13, weight: '600' },
-                padding: 18,
-                boxWidth: 12,
-                boxHeight: 12,
-                usePointStyle: true,
-                pointStyle: 'circle',
-                generateLabels: function(chart) {
-                  const data = chart.data;
-                  return data.labels.map((label, i) => {
-                    const val = data.datasets[0].data[i];
-                    const pct = totalDespesas > 0 ? ((val / totalDespesas) * 100).toFixed(1) : 0;
-                    return {
-                      text: `${label}  ${pct}%`,
-                      fillStyle: data.datasets[0].backgroundColor[i],
-                      strokeStyle: data.datasets[0].backgroundColor[i],
-                      fontColor: corTextoLegenda,
-                      hidden: false,
-                      index: i
-                    };
-                  });
-                }
-              }
-            },
-            tooltip: {
-              callbacks: {
-                label: function(context) {
-                  if (app.ocultarValoresGraficos) return ' ••••';
-                  const val = Number(context.parsed) || 0;
-                  const pct = totalDespesas > 0 ? ((val / totalDespesas) * 100).toFixed(1) : 0;
-                  return ` ${app.formatarMoeda(val)}  (${pct}%)`;
-                }
-              }
-            },
-            datalabels: {
-              formatter: function(value, ctx) {
-                const pct = totalDespesas > 0 ? ((value / totalDespesas) * 100).toFixed(1) + '%' : '';
-                return app.ocultarValoresGraficos ? '••••' : pct;
-              },
-              color: '#ffffff',
-              font: { weight: 'bold', size: 12 },
-              textStrokeColor: 'rgba(0,0,0,0.7)',
-              textStrokeWidth: 3,
-              display: function(context) { return context.dataset.data[context.dataIndex] > 0; }
-            }
-          }
+      if (entradas.length === 0) {
+        listaCategorias.innerHTML = `<div style="color:var(--text-secondary); font-size:0.9rem; text-align:center; padding:20px 0;">Sem despesas no período</div>`;
+      } else {
+        // Mais de 7 categorias: as menores somam em "Outros" para a lista não virar poluição visual.
+        const LIMITE_CATEGORIAS = 7;
+        if (entradas.length > LIMITE_CATEGORIAS) {
+          const principais = entradas.slice(0, LIMITE_CATEGORIAS);
+          const somaOutros = entradas.slice(LIMITE_CATEGORIAS).reduce((soma, [, v]) => soma + v, 0);
+          entradas = [...principais, ['Outros', somaOutros]];
         }
-      });
+
+        const totalDespesas = entradas.reduce((soma, [, v]) => soma + v, 0);
+        const maiorValor = entradas[0][1];
+        const corOutros = '#64748b';
+
+        listaCategorias.innerHTML = entradas.map(([nome, valor]) => {
+          const cat = this.data.categorias.find(c => c.Nome === nome);
+          const cor = nome === 'Outros' ? corOutros : (cat?.Cor || corOutros);
+          const pct = totalDespesas > 0 ? (valor / totalDespesas) * 100 : 0;
+          const largura = maiorValor > 0 ? (valor / maiorValor) * 100 : 0;
+          return `
+            <div class="cat-row">
+              <div class="cat-row-label">
+                <span class="cat-nome"><span class="cat-dot" style="background:${cor}"></span>${nome}</span>
+                <span class="cat-valores"><strong class="valor-monetario">${this.formatarMoeda(valor)}</strong> ${pct.toFixed(1)}%</span>
+              </div>
+              <div class="cat-track"><div class="cat-fill" style="width:${largura}%; background:${cor};"></div></div>
+            </div>
+          `;
+        }).join('');
+      }
     }
 
     // Renderizar gráfico evolução
@@ -1213,6 +1158,35 @@ const app = {
       const p = metaValor ? (valorAtual / metaValor) * 100 : 0;
       const barWidth = Math.max(0, Math.min(p, 100));
       const barColor = valorAtual < 0 ? 'var(--danger)' : i.Cor;
+
+      // Desempenho por cota: compara o preço médio pago com a cotação atual informada
+      const qtdCotas = Number(i.Quantidade_Cotas || 0);
+      const cotaMedia = Number(i.Valor_Cota_Medio || 0);
+      const cotaAtual = Number(i.Valor_Cota_Atual || 0);
+      let indicadorHtml = '';
+      if (qtdCotas > 0 && cotaMedia > 0 && cotaAtual > 0) {
+        const valorCusto = qtdCotas * cotaMedia;
+        const valorMercado = qtdCotas * cotaAtual;
+        const diferenca = valorMercado - valorCusto;
+        const percentual = valorCusto ? (diferenca / valorCusto) * 100 : 0;
+        const positivo = diferenca >= 0;
+        const cor = positivo ? 'var(--success)' : 'var(--danger)';
+        const seta = positivo ? '▲' : '▼';
+        const sinalPct = positivo ? '+' : '';
+        indicadorHtml = `
+          <div style="display:flex; align-items:center; justify-content:space-between; gap:8px; background:var(--bg-app); border-radius:8px; padding:8px 10px; margin-bottom:10px; font-size:0.78rem;">
+            <span class="valor-monetario" style="color:var(--text-secondary);">${qtdCotas.toLocaleString('pt-BR')} cotas · méd. ${this.formatarMoeda(cotaMedia)} · atual ${this.formatarMoeda(cotaAtual)}</span>
+            <span class="valor-monetario" style="color:${cor}; font-weight:700; white-space:nowrap;">${seta} ${sinalPct}${percentual.toFixed(1)}% (${this.formatarMoeda(diferenca)})</span>
+          </div>
+        `;
+      } else if (qtdCotas > 0 && !cotaAtual) {
+        indicadorHtml = `
+          <div style="font-size:0.75rem; color:var(--warning); margin-bottom:10px;">
+            ⚠ Informe a cotação atual em "Editar" para ver o desempenho.
+          </div>
+        `;
+      }
+
       container.innerHTML += `
         <div class="card" style="border-top: 4px solid ${i.Cor}">
           <div class="card-header">
@@ -1228,6 +1202,7 @@ const app = {
           </div>
           <div class="card-balance"><span class="valor-monetario">${this.formatarMoeda(valorAtual)}</span></div>
           <div style="font-size:0.8rem; color:var(--text-secondary); margin-bottom:10px;">Meta: <span class="valor-monetario">${this.formatarMoeda(metaValor)}</span></div>
+          ${indicadorHtml}
           <div style="width:100%; height:8px; background:var(--bg-app); border-radius:4px; overflow:hidden;">
             <div style="width:${barWidth}%; height:100%; background:${barColor}; transition:width 0.3s;"></div>
           </div>
@@ -1807,24 +1782,22 @@ const app = {
     if (!isEdicao) {
       payload.dados.Valor_Atual = document.getElementById('reserva-saldo').value;
     }
+
+    // Fechar modal e resetar formulário imediatamente para eliminar o delay visual
+    this.fecharModal('modal-reserva');
+    document.getElementById('form-reserva').reset();
+    document.getElementById('reserva-id').value = '';
+    document.getElementById('titulo-modal-reserva').innerText = 'Nova Reserva (Meta)';
+    document.getElementById('btn-salvar-reserva').innerText = 'Criar Reserva';
+
+    this.mostrarToast('Salvando...', 'info');
     this.requestEscrita(payload).then(res => {
       this.mostrarToast(res.mensagem, 'success');
-      this.fecharModal('modal-reserva');
-      document.getElementById('form-reserva').reset();
-      document.getElementById('reserva-id').value = '';
-      document.getElementById('titulo-modal-reserva').innerText = 'Nova Reserva (Meta)';
-      document.getElementById('btn-salvar-reserva').innerText = 'Criar Reserva';
       this.carregarDadosIniciais();
     }).catch(err => this.mostrarToast(err, 'error'));
   },
 
   salvarInvestimento() {
-    const btn = document.querySelector('#form-investimento button[type="submit"]');
-    if (btn) {
-      btn.disabled = true;
-      btn.innerText = 'Salvando...';
-    }
-
     const investId = document.getElementById('investimento-id')?.value || '';
     const isEdicao = investId.trim() !== '';
     const payload = {
@@ -1838,25 +1811,25 @@ const app = {
         Status: 'ATIVO'
       }
     };
+    const cotaAtualVal = document.getElementById('investimento-valor-cota-atual')?.value;
+    if (cotaAtualVal !== '' && cotaAtualVal !== undefined) {
+      payload.dados.Valor_Cota_Atual = cotaAtualVal;
+    }
     if (isEdicao) payload.id = investId;
 
+    // Fechar modal e resetar formulário imediatamente para eliminar o delay visual
+    this.fecharModal('modal-investimento');
+    document.getElementById('form-investimento').reset();
+    document.getElementById('investimento-id').value = '';
+    const submitBtn = document.querySelector('#form-investimento button[type="submit"]');
+    if (submitBtn) submitBtn.innerText = 'Salvar Investimento';
+    document.getElementById('investimento-nome').blur();
+
+    this.mostrarToast('Salvando...', 'info');
     this.requestEscrita(payload).then(res => {
       this.mostrarToast(res.mensagem || 'Investimento salvo com sucesso!', 'success');
-      this.fecharModal('modal-investimento');
-      document.getElementById('form-investimento').reset();
-      document.getElementById('investimento-id').value = '';
-      const submitBtn = document.querySelector('#form-investimento button[type="submit"]');
-      if (submitBtn) submitBtn.innerText = 'Salvar Investimento';
-      document.getElementById('investimento-nome').blur();
       this.carregarDadosIniciais();
-    }).catch(err => {
-      this.mostrarToast(err, 'error');
-    }).finally(() => {
-      if (btn) {
-        btn.disabled = false;
-        btn.innerText = 'Salvar Investimento';
-      }
-    });
+    }).catch(err => this.mostrarToast(err, 'error'));
   },
 
   editarInvestimento(id) {
@@ -1868,6 +1841,18 @@ const app = {
     document.getElementById('investimento-meta').value = inv.Meta_Valor || 0;
     document.getElementById('investimento-cor').value = inv.Cor || '#0284c7';
     document.getElementById('investimento-icone').value = inv.Icone || 'trending-up';
+
+    document.getElementById('investimento-valor-cota-atual').value = inv.Valor_Cota_Atual || '';
+    const qtdCotas = Number(inv.Quantidade_Cotas || 0);
+    const infoGroup = document.getElementById('investimento-info-cota');
+    if (qtdCotas > 0) {
+      document.getElementById('investimento-info-qtd').innerText = qtdCotas.toLocaleString('pt-BR');
+      document.getElementById('investimento-info-medio').innerText = this.formatarMoeda(Number(inv.Valor_Cota_Medio || 0));
+      infoGroup.style.display = '';
+    } else {
+      infoGroup.style.display = 'none';
+    }
+
     document.querySelector('#form-investimento button[type="submit"]').innerText = 'Atualizar Investimento';
     this.abrirModal('modal-investimento');
   },
@@ -1927,6 +1912,30 @@ const app = {
       contaGroup.style.display = '';
       contaSelect.setAttribute('required', 'required');
     }
+
+    // Campos de cota (valor/quantidade): só fazem sentido para Investimentos em Aporte/Resgate
+    const alvoId = document.getElementById('aporte-alvo-id')?.value || '';
+    const ehInvestimento = String(alvoId).startsWith('INV');
+    const mostrarCota = ehInvestimento && tipo !== 'RENDIMENTO';
+    const cotaGroup = document.getElementById('aporte-cota-group');
+    const cotaValorEl = document.getElementById('aporte-valor-cota');
+    const cotaQtdEl = document.getElementById('aporte-quantidade-cotas');
+    const valorEl = document.getElementById('aporte-valor');
+    if (cotaGroup) cotaGroup.style.display = mostrarCota ? '' : 'none';
+    if (cotaValorEl) cotaValorEl.toggleAttribute('required', mostrarCota);
+    if (cotaQtdEl) cotaQtdEl.toggleAttribute('required', mostrarCota);
+    if (valorEl) {
+      valorEl.readOnly = mostrarCota;
+      valorEl.placeholder = mostrarCota ? 'Calculado automaticamente' : '';
+    }
+  },
+
+  atualizarValorPorCota() {
+    const valorEl = document.getElementById('aporte-valor');
+    if (!valorEl || !valorEl.readOnly) return;
+    const cota = parseFloat(document.getElementById('aporte-valor-cota')?.value) || 0;
+    const qtd = parseFloat(document.getElementById('aporte-quantidade-cotas')?.value) || 0;
+    valorEl.value = (cota * qtd).toFixed(2);
   },
 
   salvarAporte() {
@@ -1934,11 +1943,19 @@ const app = {
     const alvoId = document.getElementById('aporte-alvo-id').value;
     const tipo = document.getElementById('aporte-tipo').value;
     const data = document.getElementById('aporte-data').value;
-    const valor = document.getElementById('aporte-valor').value;
     const contaId = document.getElementById('aporte-conta').value;
 
     const alvoTipo = alvoId && (String(alvoId).startsWith('INV_') || String(alvoId).startsWith('INV')) ? 'Investimento' : 'Reserva';
     const isRendimento = tipo === 'RENDIMENTO';
+    const usaCota = alvoTipo === 'Investimento' && !isRendimento;
+
+    const valorCota = usaCota ? (parseFloat(document.getElementById('aporte-valor-cota').value) || 0) : 0;
+    const quantidadeCotas = usaCota ? (parseFloat(document.getElementById('aporte-quantidade-cotas').value) || 0) : 0;
+    if (usaCota && (valorCota <= 0 || quantidadeCotas <= 0)) {
+      this.mostrarToast('Informe o valor da cota e a quantidade.', 'error');
+      return;
+    }
+    const valor = usaCota ? (valorCota * quantidadeCotas) : document.getElementById('aporte-valor').value;
 
     let descricao;
     if (tipo === 'SAIDA') descricao = `Aporte em ${alvoTipo}`;
@@ -1963,6 +1980,10 @@ const app = {
 
     if (!isRendimento) {
       dados.ID_Conta_Origem = contaId;
+    }
+    if (usaCota) {
+      dados.Valor_Cota = valorCota;
+      dados.Quantidade_Cotas = quantidadeCotas;
     }
 
     const payload = { acao: 'registrar_movimentacao', dados };

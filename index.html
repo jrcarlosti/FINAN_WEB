@@ -198,7 +198,7 @@
           </div>
           <div class="chart-container">
             <h3>Despesas por Categoria</h3>
-            <canvas id="chart-categorias"></canvas>
+            <div id="categorias-lista" class="categorias-lista"></div>
           </div>
         </div>
       </div>
@@ -790,6 +790,13 @@
             <input type="number" step="0.01" id="investimento-meta" class="form-control" required value="0.00">
           </div>
         </div>
+        <div class="form-group">
+          <label>Valor da Cota Atual (R$) <span style="font-weight:400;color:var(--text-secondary);">— usado para calcular o desempenho</span></label>
+          <input type="number" step="0.000001" id="investimento-valor-cota-atual" class="form-control" placeholder="Ex: 10.52">
+        </div>
+        <div class="form-group" id="investimento-info-cota" style="display:none;">
+          <small style="color:var(--text-secondary);">Você possui <strong id="investimento-info-qtd">0</strong> cotas, preço médio de compra <strong id="investimento-info-medio">R$ 0,00</strong>.</small>
+        </div>
         <div class="form-grid">
           <div class="form-group">
             <label>Cor</label>
@@ -863,6 +870,16 @@
             <option value="ENTRADA">Fazer Resgate (- no alvo, creditar na conta)</option>
             <option value="RENDIMENTO">Rendimento (+ no alvo, sem movimentar conta)</option>
           </select>
+        </div>
+        <div class="form-grid" id="aporte-cota-group" style="display:none;">
+          <div class="form-group">
+            <label>Valor da Cota (R$)</label>
+            <input type="number" step="0.000001" id="aporte-valor-cota" class="form-control" oninput="app.atualizarValorPorCota()">
+          </div>
+          <div class="form-group">
+            <label>Quantidade de Cotas</label>
+            <input type="number" step="0.000001" id="aporte-quantidade-cotas" class="form-control" oninput="app.atualizarValorPorCota()">
+          </div>
         </div>
         <div class="form-grid">
           <div class="form-group">

@@ -30,7 +30,7 @@ const HEADERS = {
   CARTOES:       ['ID','Nome','Limite','Dia_Fechamento','Dia_Vencimento','ID_Conta_Pagamento','Cor','Ativo'],
   FATURAS:       ['ID','ID_Cartao','Mes_Ano','Valor_Total','Status','Data_Vencimento'],
   RESERVAS:      ['ID','Nome','Meta_Valor','Valor_Atual','Cor','Icone','Status','Saldo_Inicial'],
-  INVESTIMENTOS: ['ID','Nome','Meta_Valor','Valor_Atual','Cor','Icone','Status','Saldo_Inicial'],
+  INVESTIMENTOS: ['ID','Nome','Meta_Valor','Valor_Atual','Cor','Icone','Status','Saldo_Inicial','Quantidade_Cotas','Valor_Cota_Medio','Valor_Cota_Atual'],
   CATEGORIAS:    ['ID','Nome','Tipo','Cor','Icone'],
   USUARIOS:      ['ID','Nome','Login','Senha','Cargo']
 };
@@ -290,6 +290,25 @@ function garantirSaldoInicial(nomeAba, ef) {
   aba.getRange(2, col, n - 1, 1).setValues(iniciais);
 }
 
+// Migração: garante as colunas de controle de cota (preço/quantidade) em planilhas antigas de INVESTIMENTOS.
+function garantirColunasInvestimento() {
+  const aba = getAba('INVESTIMENTOS');
+  let lastCol = Math.max(aba.getLastColumn(), 1);
+  let h = aba.getRange(1, 1, 1, lastCol).getValues()[0];
+  const faltando = ['Quantidade_Cotas', 'Valor_Cota_Medio', 'Valor_Cota_Atual'].filter(c => h.indexOf(c) < 0);
+  if (!faltando.length) return;
+
+  const n = aba.getLastRow();
+  faltando.forEach(nome => {
+    lastCol = aba.getLastColumn() + 1;
+    aba.getRange(1, lastCol).setValue(nome)
+       .setBackground('#1e293b').setFontColor('#f8fafc').setFontWeight('bold');
+    if (n > 1) {
+      aba.getRange(2, lastCol, n - 1, 1).setValues(Array(n - 1).fill([0]));
+    }
+  });
+}
+
 // Valor_Atual = Saldo_Inicial + efeito de todas as movimentações pagas.
 function recalcularSaldoAlvo(nomeAba, ef, div) {
   garantirSaldoInicial(nomeAba, ef);
@@ -359,27 +378,31 @@ function getDadosSincronizacaoCompleta() {
 }
 
 function listarInvestimentos() {
+  garantirColunasInvestimento();
   return abaParaJSON('INVESTIMENTOS').filter(i => String(i.Status).toUpperCase() !== 'false');
 }
 
 function criarInvestimento(d) {
   const aba = getAba('INVESTIMENTOS');
   garantirSaldoInicial('INVESTIMENTOS');
+  garantirColunasInvestimento();
   const id = gerarId('INV');
   const valorAtual = parseNum(d.Valor_Atual);
   const metaValor = parseNum(d.Meta_Valor);
-  aba.appendRow([id, d.Nome || 'Novo Investimento', metaValor, valorAtual, d.Cor || '#0284c7', d.Icone || 'trending-up', d.Status || 'ATIVO', valorAtual]);
+  const valorCotaAtual = d.Valor_Cota_Atual !== undefined ? parseNum(d.Valor_Cota_Atual) : '';
+  aba.appendRow([id, d.Nome || 'Novo Investimento', metaValor, valorAtual, d.Cor || '#0284c7', d.Icone || 'trending-up', d.Status || 'ATIVO', valorAtual, 0, 0, valorCotaAtual]);
   return { sucesso: true, id, mensagem: 'Investimento cadastrado com sucesso!' };
 }
 
 function atualizarInvestimento(id, d) {
   const aba = getAba('INVESTIMENTOS');
+  garantirColunasInvestimento();
   const rows = aba.getDataRange().getValues();
   const h = rows[0];
   const idxId = h.indexOf('ID');
   for (let i = 1; i < rows.length; i++) {
     if (String(rows[i][idxId]) === String(id)) {
-      ['Nome', 'Meta_Valor', 'Cor', 'Icone', 'Status', 'Saldo_Inicial'].forEach(field => {
+      ['Nome', 'Meta_Valor', 'Cor', 'Icone', 'Status', 'Saldo_Inicial', 'Valor_Cota_Atual'].forEach(field => {
         if (d[field] !== undefined && h.indexOf(field) >= 0) {
           const col = h.indexOf(field) + 1;
           aba.getRange(i + 1, col).setValue(field.includes('Valor') || field === 'Saldo_Inicial' ? parseNum(d[field]) : d[field]);
@@ -549,6 +572,9 @@ function registrarMovimentacao(d, opcoes) {
 
   if (d.ID_Reserva) {
     atualizarSaldoDestinoPorMovimentacao(d.ID_Reserva, d.Tipo, valor, d.Categoria);
+    if (d.Quantidade_Cotas) {
+      atualizarCotaInvestimento(d.ID_Reserva, d.Tipo, d.Quantidade_Cotas, d.Valor_Cota);
+    }
   }
 
   if (!semRecalc) recalcularTodosSaldos();
@@ -572,6 +598,44 @@ function registrarTransferencia(d) {
   marcar('gravar:transferencia');
   recalcularTodosSaldos();
   return { sucesso: true, mensagem: 'Transferência realizada com sucesso!' };
+}
+
+// Atualiza quantidade de cotas e preço médio de um Investimento a partir de um aporte/resgate.
+// Aporte (SAIDA): soma quantidade e recalcula a média ponderada. Resgate (ENTRADA): subtrai quantidade, média não muda.
+function atualizarCotaInvestimento(investimentoId, tipoMov, quantidade, valorCota) {
+  if (!investimentoId || !String(investimentoId).startsWith('INV')) return;
+  const qtd = parseNum(quantidade);
+  if (!qtd) return;
+
+  garantirColunasInvestimento();
+  const aba = getAba('INVESTIMENTOS');
+  const rows = aba.getDataRange().getValues();
+  const h = rows[0];
+  const idxId = h.indexOf('ID');
+  const idxQtd = h.indexOf('Quantidade_Cotas');
+  const idxMedio = h.indexOf('Valor_Cota_Medio');
+  if (idxQtd < 0 || idxMedio < 0) return;
+
+  for (let i = 1; i < rows.length; i++) {
+    if (String(rows[i][idxId]) === String(investimentoId)) {
+      const qtdAtual = parseNum(rows[i][idxQtd]);
+      const medioAtual = parseNum(rows[i][idxMedio]);
+      const cota = parseNum(valorCota);
+      let novaQtd, novoMedio;
+
+      if (tipoMov === 'SAIDA') {
+        novaQtd = qtdAtual + qtd;
+        novoMedio = novaQtd > 0 ? ((qtdAtual * medioAtual) + (qtd * cota)) / novaQtd : 0;
+      } else {
+        novaQtd = Math.max(0, qtdAtual - qtd);
+        novoMedio = medioAtual;
+      }
+
+      aba.getRange(i + 1, idxQtd + 1).setValue(novaQtd);
+      aba.getRange(i + 1, idxMedio + 1).setValue(novoMedio);
+      return;
+    }
+  }
 }
 
 function atualizarSaldoDestinoPorMovimentacao(destinoId, tipoMov, valor, categoria) {
