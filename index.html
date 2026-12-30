@@ -89,6 +89,9 @@
         <a href="#" class="nav-item" data-route="consumo">
           <i data-lucide="gauge"></i> Consumo (Energia / Carro)
         </a>
+        <a href="#" class="nav-item" data-route="log">
+          <i data-lucide="clipboard-list"></i> Log / Pendências <span id="badge-log" style="display:none;margin-left:auto;background:#f59e0b;color:#000;border-radius:10px;padding:0 7px;font-size:0.75rem;font-weight:700;">0</span>
+        </a>
         <a href="#" class="nav-item" data-route="reservas">
           <i data-lucide="piggy-bank"></i> Caixas Reservas
         </a>
@@ -290,6 +293,7 @@
                 <th>Categoria</th>
                 <th id="th-km">KM</th>
                 <th id="th-litros">Litros</th>
+                <th id="th-combustivel">Combustível</th>
                 <th id="th-kwh">Consumo KWh</th>
                 <th>Cartão</th>
                 <th>Parcela</th>
@@ -413,6 +417,11 @@
         <div class="grid-cards" id="lista-categorias"></div>
       </div>
 
+      <!-- VIEW: LOG -->
+      <div id="view-log" class="view">
+        <div id="log-conteudo"></div>
+      </div>
+
       <!-- VIEW: CONSUMO -->
       <div id="view-consumo" class="view">
         <div class="toolbar">
@@ -522,6 +531,15 @@
             <label>Litros abastecidos</label>
             <input type="number" step="0.01" id="lanc-litros" class="form-control" placeholder="Ex: 40,5">
           </div>
+          <div class="form-group span-2" id="grupo-combustivel" style="display: none;">
+            <label>Tipo de Combustível</label>
+            <select id="lanc-combustivel" class="form-control">
+              <option value=""></option>
+              <option value="GAC">GAC</option>
+              <option value="AEHC">AEHC</option>
+              <option value="GAC ADT">GAC ADT</option>
+            </select>
+          </div>
           <div class="form-group span-2" id="grupo-kwh" style="display: none;">
             <label>Consumo KWh</label>
             <input type="number" step="0.01" id="lanc-kwh" class="form-control" placeholder="Ex: 250">
@@ -596,6 +614,15 @@
           <div class="form-group span-2" id="edit-grupo-litros" style="display: none;">
             <label>Litros abastecidos</label>
             <input type="number" step="0.01" id="edit-litros" class="form-control" placeholder="Ex: 40,5">
+          </div>
+          <div class="form-group span-2" id="edit-grupo-combustivel" style="display: none;">
+            <label>Tipo de Combustível</label>
+            <select id="edit-combustivel" class="form-control">
+              <option value=""></option>
+              <option value="GAC">GAC</option>
+              <option value="AEHC">AEHC</option>
+              <option value="GAC ADT">GAC ADT</option>
+            </select>
           </div>
           <div class="form-group span-2" id="edit-grupo-kwh" style="display: none;">
             <label>Consumo KWh</label>
