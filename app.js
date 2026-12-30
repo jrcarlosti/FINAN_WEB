@@ -1383,7 +1383,9 @@ const app = {
     const fDataFim = document.getElementById('filtro-data-fim');
     if (fDataIni && !fDataIni.value) {
       // Sem nenhuma transação pendente/vencida: abre o Fluxo de Caixa já no mês seguinte
-      const temPendente = (this.data.movimentacoes || []).some(m => ['PENDENTE', 'VENCIDO'].includes(String(m.Status).toUpperCase()));
+      // Só conta pendências até o fim do mês atual (parcelas/contas de meses futuros são pendentes por natureza)
+      const temPendente = (this.data.movimentacoes || []).some(m => ['PENDENTE', 'VENCIDO'].includes(String(m.Status).toUpperCase())
+        && String(m.Data || '').substring(0, 10) <= diaU);
       if (temPendente) {
         fDataIni.value = dia1;
         fDataFim.value = diaU;
