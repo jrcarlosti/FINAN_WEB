@@ -20,6 +20,8 @@ const app = {
   ocultarValoresGraficos: false,
   compactCharts: true,
 
+  CAPACIDADE_TANQUE: 54, // Onix 2015 1.0 LT (litros)
+
   init() {
     Chart.register(ChartDataLabels);
     lucide.createIcons();
@@ -1506,6 +1508,7 @@ const app = {
     const ehEnergia = this.ehCategoriaEnergia(categoriaNome);
     const kmValor = ehCarro ? (document.getElementById('lanc-km')?.value.trim() || '') : '';
     const litrosValor = ehCarro ? (document.getElementById('lanc-litros')?.value.trim() || '') : '';
+    const tanqueValor = ehCarro ? (document.getElementById('lanc-tanque')?.value || 'SIM') : '';
     const combValor = ehCarro ? (document.getElementById('lanc-combustivel')?.value || '') : '';
     const kwhValor = ehEnergia ? (document.getElementById('lanc-kwh')?.value.trim() || '') : '';
 
@@ -1524,7 +1527,8 @@ const app = {
         KM: kmValor,
         Litros: litrosValor,
         Consumo_KWh: kwhValor,
-        Combustivel: combValor
+        Combustivel: combValor,
+        Tanque_Cheio: tanqueValor
       }
     };
 
@@ -1538,7 +1542,7 @@ const app = {
     // UX Otimizado: Fecha modal imediatamente, reseta formulário e simula sucesso instantâneo
     this.fecharModal('modal-lancamento');
     document.getElementById('form-lancamento').reset();
-    ['grupo-km', 'grupo-litros', 'grupo-kwh', 'grupo-combustivel'].forEach(g => { const el = document.getElementById(g); if (el) el.style.display = 'none'; });
+    ['grupo-km', 'grupo-litros', 'grupo-kwh', 'grupo-combustivel', 'grupo-tanque'].forEach(g => { const el = document.getElementById(g); if (el) el.style.display = 'none'; });
     this.mostrarToast('Sincronizando com a nuvem...', 'info');
     
     // Libera o botão silenciosamente
@@ -1571,7 +1575,8 @@ const app = {
     document.getElementById('edit-litros').value = mov.Litros || '';
     document.getElementById('edit-kwh').value = mov.Consumo_KWh || '';
     document.getElementById('edit-combustivel').value = mov.Combustivel || '';
-    ['edit-km', 'edit-litros', 'edit-kwh', 'edit-combustivel'].forEach(fid => {
+    document.getElementById('edit-tanque').value = String(mov.Tanque_Cheio || 'SIM').toUpperCase() === 'NAO' ? 'NAO' : 'SIM';
+    ['edit-km', 'edit-litros', 'edit-kwh', 'edit-combustivel', 'edit-tanque'].forEach(fid => {
       const el = document.getElementById(fid);
       el.dataset.tocado = '';
       el.oninput = el.onchange = () => { el.dataset.tocado = '1'; };
@@ -1613,6 +1618,7 @@ const app = {
         enviar('KM', 'edit-km');
         enviar('Litros', 'edit-litros');
         enviar('Combustivel', 'edit-combustivel');
+        payload.dados.Tanque_Cheio = document.getElementById('edit-tanque').value;
       } else if (this.ehCategoriaEnergia(nomeCat)) {
         enviar('Consumo_KWh', 'edit-kwh');
       }
@@ -2508,6 +2514,7 @@ const app = {
     mostrar(g('km'), carro, `${p}-km`);
     mostrar(g('litros'), carro, `${p}-litros`);
     mostrar(g('combustivel'), carro, `${p}-combustivel`);
+    if (g('tanque')) g('tanque').style.display = carro ? 'flex' : 'none';
     mostrar(g('kwh'), energia, `${p}-kwh`);
   },
 
@@ -2525,6 +2532,7 @@ const app = {
         if (num(m.KM) > 0 && !(num(m.Litros) > 0)) falta.push('Litros');
         if (num(m.Litros) > 0 && !(num(m.KM) > 0)) falta.push('KM');
         if (num(m.KM) > 0 && num(m.Litros) > 0 && !String(m.Combustivel || '').trim()) falta.push('Tipo de Combustível');
+        if (num(m.Litros) > this.CAPACIDADE_TANQUE) { itens.push({ m, falta: [`Litros (${num(m.Litros)} L > tanque de ${this.CAPACIDADE_TANQUE} L)`], aviso: 'Verifique se digitou os litros corretamente' }); }
         if (falta.length) itens.push({ m, falta, aviso: 'Não entra no cálculo de km/L' + (falta.includes('Tipo de Combustível') ? ' por combustível' : '') });
       } else if (this.ehCategoriaEnergia(cat) && !(num(m.Consumo_KWh) > 0)) {
         itens.push({ m, falta: ['Consumo KWh'], aviso: 'Não entra no relatório de energia' });
@@ -2598,15 +2606,28 @@ const app = {
     // ---- CARRO ----
     const carroTodos = todas.filter(m => String(m.Categoria || '').toUpperCase() === 'CARRO')
       .sort((a, b) => dia(a).localeCompare(dia(b)));
-    // Abastecimentos = lançamentos com KM e Litros. Método tanque cheio: litros do abastecimento ÷ KM rodados desde o anterior.
+    // Método do tanque cheio: o km/L só é calculado entre dois abastecimentos "tanque cheio".
+    // Abastecimentos parciais entre eles entram somando litros e valor. Sem informação = tanque cheio.
     const abast = carroTodos.filter(m => num(m.KM) > 0 && num(m.Litros) > 0);
+    const cheio = (m) => String(m.Tanque_Cheio || 'SIM').toUpperCase() !== 'NAO';
     const trechos = [];
-    for (let i = 1; i < abast.length; i++) {
-      const km = num(abast[i].KM) - num(abast[i - 1].KM);
-      if (km <= 0) continue;
-      const l = num(abast[i].Litros);
-      trechos.push({ data: dia(abast[i]), km, litros: l, valor: num(abast[i].Valor), comb: String(abast[i - 1].Combustivel || '').trim(), kml: km / l, custoKm: num(abast[i].Valor) / km, kmFinal: num(abast[i].KM) });
-    }
+    let ancora = -1; // índice do último abastecimento com tanque cheio
+    abast.forEach((m, i) => {
+      if (!cheio(m)) return;
+      if (ancora >= 0) {
+        const km = num(m.KM) - num(abast[ancora].KM);
+        const grupo = abast.slice(ancora + 1, i + 1); // parciais + este cheio
+        const litros = grupo.reduce((x, y) => x + num(y.Litros), 0);
+        const valor = grupo.reduce((x, y) => x + num(y.Valor), 0);
+        // combustível que estava no tanque durante o trecho: o do cheio anterior + parciais (misto se divergirem)
+        const combs = [...new Set(abast.slice(ancora, i).map(y => String(y.Combustivel || '').trim()))];
+        const comb = combs.length === 1 ? combs[0] : (combs.every(Boolean) ? 'Misto' : '');
+        if (km > 0 && litros > 0) {
+          trechos.push({ data: dia(m), km, litros, valor, comb, n: grupo.length, kml: km / litros, custoKm: valor / km, kmFinal: num(m.KM) });
+        }
+      }
+      ancora = i;
+    });
     const trechosPer = trechos.filter(t => (!de || t.data >= de) && (!ate || t.data <= ate));
     let htmlCarro = '';
     if (!trechosPer.length) {
@@ -2617,6 +2638,7 @@ const app = {
       const cards = `<div class="grid-cards" style="margin-bottom:16px;">
         <div class="card"><div style="color:var(--text-secondary);">Último abastecimento</div><h2>${fmt(ultimo.kml)} km/L</h2><small>${fmt(ultimo.km, 0)} km com ${fmt(ultimo.litros)} L</small></div>
         <div class="card"><div style="color:var(--text-secondary);">Média do período</div><h2>${fmt(tKm / tL)} km/L</h2><small>${fmt(tKm, 0)} km • ${fmt(tL)} L</small></div>
+        <div class="card"><div style="color:var(--text-secondary);">Autonomia com tanque cheio</div><h2>${fmt(tKm / tL * this.CAPACIDADE_TANQUE, 0)} km</h2><small>Média ${fmt(tKm / tL)} km/L × ${this.CAPACIDADE_TANQUE} L (Onix 1.0 LT)</small></div>
         <div class="card"><div style="color:var(--text-secondary);">Custo por KM</div><h2>${brl(tV / tKm)}</h2><small>Combustível: ${brl(tV)}</small></div></div>`;
       // Comparativo por tipo de combustível (o trecho rodado consumiu o combustível do abastecimento anterior)
       const porComb = {};
@@ -2652,7 +2674,7 @@ const app = {
         const ant = trechos[idx - 1].kml;
         return `<span title="Anterior: ${fmt(ant)} km/L" style="color:${v > 0 ? 'var(--success, #10b981)' : 'var(--danger, #ef4444)'};">${v > 0 ? '▲' : '▼'} ${fmt(Math.abs(v), 1)}%</span> <small style="color:var(--text-secondary);">(de ${fmt(ant)})</small>`;
       };
-      const linhas = trechosPer.slice().reverse().map(t => `<tr><td>${t.data.split('-').reverse().join('/')}</td><td>${fmt(t.kmFinal, 0)} km</td><td>${fmt(t.km, 0)} km</td><td>${fmt(t.litros)} L</td><td>${t.comb || '-'}</td><td>${brl(t.valor)}</td><td><b>${fmt(t.kml)} km/L</b></td><td>${varKml(t)}</td><td>${brl(t.custoKm)}</td></tr>`).join('');
+      const linhas = trechosPer.slice().reverse().map(t => `<tr><td>${t.data.split('-').reverse().join('/')}</td><td>${fmt(t.kmFinal, 0)} km</td><td>${fmt(t.km, 0)} km</td><td>${fmt(t.litros)} L${t.n > 1 ? ` <small style="color:var(--text-secondary);">(${t.n} abast.)</small>` : ''}</td><td>${t.comb || '-'}</td><td>${brl(t.valor)}</td><td><b>${fmt(t.kml)} km/L</b></td><td>${varKml(t)}</td><td>${brl(t.custoKm)}</td></tr>`).join('');
       htmlCarro = cards + htmlComparativo + `<div class="table-container"><table class="table"><thead><tr><th>Data</th><th>Odômetro</th><th>KM rodados</th><th>Litros</th><th>Combustível</th><th>Valor</th><th>km/L</th><th>Variação vs anterior</th><th>R$/km</th></tr></thead><tbody>${linhas}</tbody></table></div>`;
     }
 

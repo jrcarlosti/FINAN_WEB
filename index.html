@@ -531,6 +531,13 @@
             <label>Litros abastecidos</label>
             <input type="number" step="0.01" id="lanc-litros" class="form-control" placeholder="Ex: 40,5">
           </div>
+          <div class="form-group span-2" id="grupo-tanque" style="display: none;">
+            <label>Encheu o tanque? <small style="color:var(--text-secondary);">(Onix 1.0 LT — tanque de 54 L)</small></label>
+            <select id="lanc-tanque" class="form-control">
+              <option value="SIM">Sim — tanque cheio</option>
+              <option value="NAO">Não — abastecimento parcial</option>
+            </select>
+          </div>
           <div class="form-group span-2" id="grupo-combustivel" style="display: none;">
             <label>Tipo de Combustível</label>
             <select id="lanc-combustivel" class="form-control">
@@ -614,6 +621,13 @@
           <div class="form-group span-2" id="edit-grupo-litros" style="display: none;">
             <label>Litros abastecidos</label>
             <input type="number" step="0.01" id="edit-litros" class="form-control" placeholder="Ex: 40,5">
+          </div>
+          <div class="form-group span-2" id="edit-grupo-tanque" style="display: none;">
+            <label>Encheu o tanque? <small style="color:var(--text-secondary);">(Onix 1.0 LT — tanque de 54 L)</small></label>
+            <select id="edit-tanque" class="form-control">
+              <option value="SIM">Sim — tanque cheio</option>
+              <option value="NAO">Não — abastecimento parcial</option>
+            </select>
           </div>
           <div class="form-group span-2" id="edit-grupo-combustivel" style="display: none;">
             <label>Tipo de Combustível</label>

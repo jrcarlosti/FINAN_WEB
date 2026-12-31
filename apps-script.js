@@ -26,7 +26,7 @@
 
 const HEADERS = {
   CONTAS:        ['ID','Nome','Tipo','Banco','Saldo_Inicial','Saldo_Atual','Cor','Ativo'],
-  MOVIMENTACOES: ['ID','Data','Hora','Tipo','Descricao','Valor','ID_Conta_Origem','ID_Conta_Destino','Categoria','Forma_Pagamento','Status','ID_Cartao','Parcela_Info','ID_Reserva','Observacao','Operador','KM','Litros','Consumo_KWh','Combustivel'],
+  MOVIMENTACOES: ['ID','Data','Hora','Tipo','Descricao','Valor','ID_Conta_Origem','ID_Conta_Destino','Categoria','Forma_Pagamento','Status','ID_Cartao','Parcela_Info','ID_Reserva','Observacao','Operador','KM','Litros','Consumo_KWh','Combustivel','Tanque_Cheio'],
   CARTOES:       ['ID','Nome','Limite','Dia_Fechamento','Dia_Vencimento','ID_Conta_Pagamento','Cor','Ativo'],
   FATURAS:       ['ID','ID_Cartao','Mes_Ano','Valor_Total','Status','Data_Vencimento'],
   RESERVAS:      ['ID','Nome','Meta_Valor','Valor_Atual','Cor','Icone','Status','Saldo_Inicial'],
@@ -543,7 +543,8 @@ function registrarMovimentacao(d, opcoes) {
         (p === 1 ? (d.KM || '') : ''), // KM somente na 1a parcela
         (p === 1 ? (d.Litros || '') : ''),
         (p === 1 ? (d.Consumo_KWh || '') : ''),
-        (p === 1 ? (d.Combustivel || '') : '')
+        (p === 1 ? (d.Combustivel || '') : ''),
+        (p === 1 ? (d.Tanque_Cheio || '') : '')
       ]);
       
       if (d.ID_Reserva) {
@@ -567,7 +568,7 @@ function registrarMovimentacao(d, opcoes) {
     d.ID_Conta_Origem || '', d.ID_Conta_Destino || '', d.Categoria || 'Geral',
     d.Forma_Pagamento || 'PIX', status, d.ID_Cartao || '',
     d.Parcela_Info || '', d.ID_Reserva || '', d.Observacao || '', d.Operador || 'Sistema',
-    d.KM || '', d.Litros || '', d.Consumo_KWh || '', d.Combustivel || ''
+    d.KM || '', d.Litros || '', d.Consumo_KWh || '', d.Combustivel || '', d.Tanque_Cheio || ''
   ]);
   marcar('gravar:appendRow');
 
@@ -680,7 +681,7 @@ function atualizarMovimentacao(id, d) {
 
   for (let i = 1; i < rows.length; i++) {
     if (String(rows[i][idxId]) === String(id)) {
-      ['Tipo', 'Data', 'Descricao', 'Valor', 'ID_Conta_Origem', 'ID_Conta_Destino', 'Categoria', 'Forma_Pagamento', 'Status', 'ID_Cartao', 'Parcela_Info', 'ID_Reserva', 'Observacao', 'KM', 'Litros', 'Consumo_KWh', 'Combustivel'].forEach(c => {
+      ['Tipo', 'Data', 'Descricao', 'Valor', 'ID_Conta_Origem', 'ID_Conta_Destino', 'Categoria', 'Forma_Pagamento', 'Status', 'ID_Cartao', 'Parcela_Info', 'ID_Reserva', 'Observacao', 'KM', 'Litros', 'Consumo_KWh', 'Combustivel', 'Tanque_Cheio'].forEach(c => {
         if (d[c] !== undefined) {
           const col = h.indexOf(c) + 1;
           let val = d[c];
@@ -720,7 +721,7 @@ function atualizarMovimentacaoLote(ids, d, mes) {
       if (!dataLinha.startsWith(filtrarMes)) continue;
     }
 
-    ['Tipo', 'Data', 'Descricao', 'Valor', 'ID_Conta_Origem', 'ID_Conta_Destino', 'Categoria', 'Forma_Pagamento', 'Status', 'ID_Cartao', 'Parcela_Info', 'ID_Reserva', 'Observacao', 'KM', 'Litros', 'Consumo_KWh', 'Combustivel'].forEach(c => {
+    ['Tipo', 'Data', 'Descricao', 'Valor', 'ID_Conta_Origem', 'ID_Conta_Destino', 'Categoria', 'Forma_Pagamento', 'Status', 'ID_Cartao', 'Parcela_Info', 'ID_Reserva', 'Observacao', 'KM', 'Litros', 'Consumo_KWh', 'Combustivel', 'Tanque_Cheio'].forEach(c => {
       if (d[c] !== undefined) {
         const colIdx = h.indexOf(c);
         let val = d[c];
